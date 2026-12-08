@@ -355,9 +355,109 @@ pub(crate) fn burn_geometries<'a>(
     bufs.pop().unwrap_or_default()
 }
 
+/// A polygon given by its rings and a `u32` burn value, for [`burn_polygons_u32`] and
+/// [`rasterize_polygons_u32`].
+///
+/// Rings are `[x, y]` vertices in the grid's CRS. A ring may be open or closed (its last vertex
+/// equal to its first) and may turn either way: rings are closed and turned clockwise before they
+/// are burned, as [`rasterize`] and GDAL 3.13.3's `GDALCollectRingsFromGeometry` do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PolygonRing<'a> {
+    /// The exterior ring, of at least 3 vertices.
+    pub exterior: &'a [[f64; 2]],
+    /// The interior rings (holes), each of at least 3 vertices.
+    pub interiors: &'a [&'a [[f64; 2]]],
+    /// The value burned into the pixels the polygon covers.
+    pub value: u32,
+}
+
+/// Burns `polygons` into `out`, a single `u32` band of `grid.cols` by `grid.rows` pixels in row
+/// order, after filling it with `init`.
+///
+/// The pixels burned are those of [`rasterize`] in replace mode with an `UInt32` output and each
+/// polygon's value as its attribute: the same scanline fill (pixel centres inside) and, with
+/// `all_touched`, the same edge walk, as GDAL 3.13.3's `alg/llrasterize.cpp`. Polygons are burned
+/// in order, so the last of overlapping polygons wins. The rings are read in place, without
+/// building vector layers, features or geometries, and bands of rows are burned in parallel with
+/// the same result as a single pass. The grid's CRS is not used: rings are taken as being in it.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] when `out` does not hold `grid.cols * grid.rows` pixels, the grid is
+/// larger than the rasterizer supports, its pixel size is zero or not finite, or a ring has fewer
+/// than 3 vertices; [`Error::Unsupported`] for a rotated grid, as [`rasterize`].
+pub fn burn_polygons_u32(polygons: &[PolygonRing<'_>], grid: &Grid, init: u32, all_touched: bool, out: &mut [u32]) -> Result<()> {
+    let shapes = polygon_shapes(polygons, grid)?;
+    let n = crate::dataset::fallible::len(&[grid.cols, grid.rows], "the rasterized output")?;
+    if out.len() != n {
+        return Err(Error::InvalidArgument(format!(
+            "the output buffer holds {} pixels, not the {n} of a {} by {} grid",
+            out.len(),
+            grid.cols,
+            grid.rows
+        )));
+    }
+    out.fill(init);
+    draw_polygon_shapes(polygons, &shapes, grid, all_touched, out);
+    Ok(())
+}
+
+/// [`burn_polygons_u32`] into a new buffer of `grid.cols * grid.rows` pixels, in row order.
+///
+/// # Errors
+///
+/// As [`burn_polygons_u32`], and an error when the buffer cannot be allocated.
+pub fn rasterize_polygons_u32(polygons: &[PolygonRing<'_>], grid: &Grid, init: u32, all_touched: bool) -> Result<Vec<u32>> {
+    let shapes = polygon_shapes(polygons, grid)?;
+    let n = crate::dataset::fallible::len(&[grid.cols, grid.rows], "the rasterized output")?;
+    let mut out = crate::dataset::fallible::filled(n, init, "the rasterized output")?;
+    draw_polygon_shapes(polygons, &shapes, grid, all_touched, &mut out);
+    Ok(out)
+}
+
+/// Burns the shapes of [`polygon_shapes`] with their polygons' values into `out`.
+fn draw_polygon_shapes(polygons: &[PolygonRing<'_>], shapes: &[(usize, Shape)], grid: &Grid, all_touched: bool, out: &mut [u32]) {
+    let values: Vec<Vec<f64>> = polygons.iter().map(|p| vec![f64::from(p.value)]).collect();
+    draw_shapes(&mut [out], &values, shapes, (grid.cols, grid.rows), DataType::U32, MergeAlg::Replace, all_touched);
+}
+
+/// The shapes of `polygons` in the pixel coordinates of `grid`, each with the index of its value.
+fn polygon_shapes(polygons: &[PolygonRing<'_>], grid: &Grid) -> Result<Vec<(usize, Shape)>> {
+    validate_grid_dimensions(grid)?;
+    let [g0, g1, g2, g3, g4, g5] = grid.geo_transform;
+    if g2 != 0.0 || g4 != 0.0 {
+        return Err(Error::Unsupported("rotated grids are not supported".into()));
+    }
+    if g1 == 0.0 || g5 == 0.0 || !g1.is_finite() || !g5.is_finite() {
+        return Err(Error::InvalidArgument("the output grid pixel size must be finite and nonzero".into()));
+    }
+    for (i, p) in polygons.iter().enumerate() {
+        if let Some(ring) = std::iter::once(p.exterior).chain(p.interiors.iter().copied()).position(|r| r.len() < 3) {
+            return Err(Error::InvalidArgument(format!("ring {ring} of polygon {i} has fewer than 3 vertices")));
+        }
+    }
+    // As `burn_into`, with GDAL's inverse geotransform for north-up grids.
+    let inv = [-g0 / g1, 1.0 / g1, -g3 / g5, 1.0 / g5];
+    let mut shapes = Vec::new();
+    crate::dataset::fallible::reserve(&mut shapes, polygons.len(), "the polygons to rasterize")?;
+    for (i, p) in polygons.iter().enumerate() {
+        let mut parts = Parts::default();
+        for ring in std::iter::once(p.exterior).chain(p.interiors.iter().copied()) {
+            parts.push_ring_xy(ring);
+        }
+        for (x, y) in parts.x.iter_mut().zip(parts.y.iter_mut()) {
+            *x = inv[0] + *x * inv[1];
+            *y = inv[2] + *y * inv[3];
+        }
+        let y_range = y_range(&parts.y);
+        shapes.push((i, Shape { geom_type: GeometryType::Polygon, parts, y_range }));
+    }
+    Ok(shapes)
+}
+
 /// Draws `shapes` with their `values` into `bufs`, a buffer a band.
 fn draw_shapes<T: Pixel>(
-    bufs: &mut [Vec<T>],
+    bufs: &mut [impl AsMut<[T]>],
     values: &[Vec<f64>],
     shapes: &[(usize, Shape)],
     (cols, rows): (usize, usize),
@@ -371,7 +471,7 @@ fn draw_shapes<T: Pixel>(
     let stripe_rows = rows.div_ceil(crate::par::threads()).max(1);
     let mut stripes: Vec<Vec<&mut [T]>> = (0..rows.div_ceil(stripe_rows)).map(|_| Vec::with_capacity(bands)).collect();
     for buf in bufs.iter_mut() {
-        for (stripe, part) in stripes.iter_mut().zip(buf.chunks_mut(stripe_rows * cols)) {
+        for (stripe, part) in stripes.iter_mut().zip(buf.as_mut().chunks_mut(stripe_rows * cols)) {
             stripe.push(part);
         }
     }
@@ -574,6 +674,19 @@ impl Parts {
         }
         self.push(coords.into_iter());
     }
+
+    /// Adds an `[x, y]` ring clockwise and closed, as [`Self::push_ring`].
+    fn push_ring_xy(&mut self, r: &[[f64; 2]]) {
+        let (Some(&first), Some(last)) = (r.first(), r.last()) else { return };
+        let closing = (first != *last).then_some(first);
+        let coords = r.iter().copied().chain(closing).map(|[x, y]| (x, y));
+        if is_clockwise_by(r.len(), |i| (r[i][0], r[i][1])) {
+            self.push(coords);
+        } else {
+            let coords: Vec<(f64, f64)> = coords.collect();
+            self.push(coords.into_iter().rev());
+        }
+    }
 }
 
 /// Collects the geometry's coordinates as GDAL's `GDALCollectRingsFromGeometry` does: lines in
@@ -600,14 +713,18 @@ fn collect(g: &Geometry, p: &mut Parts) {
 
 /// Whether a ring turns clockwise, by its signed area.
 fn is_clockwise(r: &[wbvector::Coord]) -> bool {
-    let n = r.len();
+    is_clockwise_by(r.len(), |i| (r[i].x, r[i].y))
+}
+
+/// Whether the ring of `n` points `point(0..n)` turns clockwise, by its signed area.
+fn is_clockwise_by(n: usize, point: impl Fn(usize) -> (f64, f64)) -> bool {
     if n < 3 {
         return false;
     }
     let mut sum = 0.0;
     for i in 0..n {
-        let (a, b) = (&r[i], &r[(i + 1) % n]);
-        sum += (b.x - a.x) * (b.y + a.y);
+        let ((ax, ay), (bx, by)) = (point(i), point((i + 1) % n));
+        sum += (bx - ax) * (by + ay);
     }
     sum > 0.0
 }
@@ -652,18 +769,20 @@ fn prepare_shape(g: &Geometry, merge: MergeAlg, inv: &[f64; 4], values: usize, o
         *x = inv[0] + *x * inv[1];
         *y = inv[2] + *y * inv[3];
     }
-    let mut y_range = (f64::INFINITY, f64::NEG_INFINITY);
-    for &y in &p.y {
-        if y.is_nan() {
-            y_range = (f64::NAN, f64::NAN);
-            break;
-        }
-        y_range = (y_range.0.min(y), y_range.1.max(y));
-    }
-    if p.y.is_empty() {
-        y_range = (f64::NAN, f64::NAN);
-    }
+    let y_range = y_range(&p.y);
     out.push((values, Shape { geom_type: t, parts: p, y_range }));
+}
+
+/// The range of a shape's y coordinates: NaN when it has none, or one that is NaN.
+fn y_range(ys: &[f64]) -> (f64, f64) {
+    let mut range = (f64::INFINITY, f64::NEG_INFINITY);
+    for &y in ys {
+        if y.is_nan() {
+            return (f64::NAN, f64::NAN);
+        }
+        range = (range.0.min(y), range.1.max(y));
+    }
+    if ys.is_empty() { (f64::NAN, f64::NAN) } else { range }
 }
 
 /// Burns a shape.
@@ -1599,5 +1718,105 @@ mod tests {
         let l = layer(vec![Geometry::point(1.0, 1.0)]);
         let o = RasterizeOptions { burn_values: vec![1.0], grid: Some(g), ..Default::default() };
         assert!(matches!(rasterize(&[l], &o), Err(Error::InvalidArgument(_))));
+    }
+
+    /// A polygon's exterior ring, interior rings and value.
+    type OwnedRings = (Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>, u32);
+
+    /// Rings of overlapping polygons, some with holes, open or closed and turning either way.
+    fn direct_polygon_rings(count: usize, (w, h): (f64, f64), origin: (f64, f64)) -> Vec<OwnedRings> {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        (0..count)
+            .map(|i| {
+                let (cx, cy) = (origin.0 + next() * w, origin.1 + next() * h);
+                let radius = 0.5 + next() * w / 6.0;
+                let sides = 3 + (next() * 9.0) as usize;
+                let ring = |r: f64, clockwise: bool| -> Vec<[f64; 2]> {
+                    let sign = if clockwise { -1.0 } else { 1.0 };
+                    (0..sides)
+                        .map(|k| {
+                            let a = sign * std::f64::consts::TAU * k as f64 / sides as f64;
+                            [cx + r * a.cos(), cy + r * a.sin()]
+                        })
+                        .collect()
+                };
+                let mut exterior = ring(radius, i % 2 == 0);
+                if i % 3 == 0 {
+                    exterior.push(exterior[0]);
+                }
+                let holes = if i % 4 == 1 { vec![ring(radius / 3.0, i % 8 == 1)] } else { Vec::new() };
+                (exterior, holes, 1 + i as u32 * 7)
+            })
+            .collect()
+    }
+
+    fn rasterize_rings_reference(rings: &[OwnedRings], grid: &Grid, init: u32, all_touched: bool) -> Vec<u32> {
+        let coords = |r: &[[f64; 2]]| r.iter().map(|&[x, y]| Coord::xy(x, y)).collect::<Vec<_>>();
+        let mut l = Layer::new("t");
+        l.schema.add_field(FieldDef::new("v", FieldType::Integer));
+        for (i, (exterior, holes, value)) in rings.iter().enumerate() {
+            let geometry = Geometry::polygon(coords(exterior), holes.iter().map(|h| coords(h)).collect());
+            l.features.push(Feature { fid: i as u64, geometry: Some(geometry), attributes: vec![FieldValue::Integer(i64::from(*value))] });
+        }
+        let o = RasterizeOptions {
+            attribute: Some("v".into()),
+            grid: Some(grid.clone()),
+            data_type: Some(DataType::U32),
+            init: vec![f64::from(init)],
+            all_touched,
+            ..Default::default()
+        };
+        let RasterData::U32(v) = rasterize(&[l], &o).unwrap().raster.data else { panic!("not UInt32") };
+        v
+    }
+
+    #[test]
+    fn polygons_u32_burn_the_pixels_of_rasterize() {
+        let (cols, rows) = (173, 131);
+        let north_up = Grid { geo_transform: [500.0, 2.0, 0.0, 900.0, 0.0, -1.5], cols, rows, crs: SpatialRef::default() };
+        let south_up = Grid { geo_transform: [500.0, 2.0, 0.0, 900.0 - 1.5 * rows as f64, 0.0, 1.5], ..north_up.clone() };
+        let rings = direct_polygon_rings(400, (2.0 * cols as f64, 1.5 * rows as f64), (500.0 - 20.0, 900.0 - 1.5 * rows as f64 - 20.0));
+        let holes: Vec<Vec<&[[f64; 2]]>> = rings.iter().map(|(_, h, _)| h.iter().map(Vec::as_slice).collect()).collect();
+        let polygons: Vec<PolygonRing> =
+            rings.iter().zip(&holes).map(|((exterior, _, value), interiors)| PolygonRing { exterior, interiors, value: *value }).collect();
+        for grid in [&north_up, &south_up] {
+            for all_touched in [false, true] {
+                let want = rasterize_rings_reference(&rings, grid, 3, all_touched);
+                assert!(want.iter().filter(|&&v| v != 3).count() > cols * rows / 2, "the polygons cover most of the grid");
+                assert_eq!(rasterize_polygons_u32(&polygons, grid, 3, all_touched).unwrap(), want, "all_touched {all_touched}");
+                let serial = crate::with_thread_limit(1, || rasterize_polygons_u32(&polygons, grid, 3, all_touched)).unwrap();
+                assert_eq!(serial, want, "serial, all_touched {all_touched}");
+                let mut out = vec![u32::MAX; cols * rows];
+                burn_polygons_u32(&polygons, grid, 3, all_touched, &mut out).unwrap();
+                assert_eq!(out, want, "into a buffer, all_touched {all_touched}");
+            }
+        }
+    }
+
+    #[test]
+    fn polygons_u32_fill_with_init_and_refuse_invalid_input() {
+        let g = grid(4, 3);
+        assert_eq!(rasterize_polygons_u32(&[], &g, 9, false).unwrap(), vec![9; 12]);
+        let square = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]];
+        let polygon = PolygonRing { exterior: &square, interiors: &[], value: 5 };
+        assert!(matches!(burn_polygons_u32(&[polygon], &g, 0, false, &mut [0; 11]), Err(Error::InvalidArgument(_))));
+        let short: &[[f64; 2]] = &square[..2];
+        for invalid in [PolygonRing { exterior: short, ..polygon }, PolygonRing { interiors: &[short], ..polygon }] {
+            assert!(matches!(rasterize_polygons_u32(&[polygon, invalid], &g, 0, false), Err(Error::InvalidArgument(_))));
+        }
+        let mut rotated = g.clone();
+        rotated.geo_transform[2] = 0.1;
+        assert!(matches!(rasterize_polygons_u32(&[polygon], &rotated, 0, false), Err(Error::Unsupported(_))));
+        let mut flat = g.clone();
+        flat.geo_transform[5] = 0.0;
+        assert!(matches!(rasterize_polygons_u32(&[polygon], &flat, 0, false), Err(Error::InvalidArgument(_))));
+        let huge = Grid { cols: i32::MAX as usize + 1, ..g };
+        assert!(matches!(rasterize_polygons_u32(&[polygon], &huge, 0, false), Err(Error::InvalidArgument(_))));
     }
 }
