@@ -76,7 +76,7 @@ impl LookupIndices {
 /// Each destination pixel stores its exact nearest-neighbor source pixel index (or an unmapped
 /// sentinel), computed with the same [`super::Resampling::Nearest`] coordinate pipeline as
 /// [`super::warp`]. Applying the plan to a source slice via [`Self::apply_f32`] or
-/// [`Self::apply_data`] performs a parallel gather over [`crate::par`] without repeating CRS or
+/// [`Self::apply_data`] gathers the source values in parallel, without repeating CRS or
 /// approximate-transformer work.
 ///
 /// With [`NearestWarpOptions::grid_invariant`] (the default), `warp` samples each destination pixel
