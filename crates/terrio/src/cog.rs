@@ -2431,6 +2431,33 @@ impl LazyRaster {
         }
     }
 
+    /// [`LazyRaster::read_window`] with at most `max_threads` threads: the read runs under
+    /// [`crate::with_thread_limit`], so it bounds this call's chunk decoding and band copying
+    /// without changing the process-wide pool or other threads. With `max_threads == 1` the read
+    /// decodes on the calling thread and starts no decode workers. The pixels are those of
+    /// [`LazyRaster::read_window`] for any `max_threads`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `max_threads` is 0; otherwise the errors of
+    /// [`LazyRaster::read_window`].
+    pub fn read_window_with_threads(&mut self, window: Window, options: &WindowOptions, max_threads: usize) -> Result<RasterDataset> {
+        check_max_threads(max_threads)?;
+        crate::with_thread_limit(max_threads, || self.read_window(window, options))
+    }
+
+    /// [`LazyRaster::read_geotiff_samples`] with at most `max_threads` threads, as
+    /// [`LazyRaster::read_window_with_threads`] bounds them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `max_threads` is 0; otherwise the errors of
+    /// [`LazyRaster::read_geotiff_samples`].
+    pub fn read_geotiff_samples_with_threads(&mut self, window: Window, options: &WindowOptions, max_threads: usize) -> Result<RasterData> {
+        check_max_threads(max_threads)?;
+        crate::with_thread_limit(max_threads, || self.read_geotiff_samples(window, options))
+    }
+
     /// The nodata values of some bands (numbered from 1) at full resolution or of an overview,
     /// whose own tags a GeoTIFF's overview may carry.
     pub fn level_band_nodata(&self, bands: &[usize], overview: Option<usize>) -> Vec<Option<f64>> {
@@ -4978,6 +5005,14 @@ pub(crate) fn sample_type<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<(DataT
     })
 }
 
+/// Refuses a per-call thread budget of 0, which [`crate::with_thread_limit`] would read as 1.
+fn check_max_threads(max_threads: usize) -> Result<()> {
+    if max_threads == 0 {
+        return Err(Error::InvalidArgument("max_threads must be at least 1".into()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     /// A GeoTIFF is opened to be copied by window; a format read whole, or a file the lazy reader
@@ -6498,6 +6533,44 @@ mod tests {
                 let b = r_scoped.read_window(Window::full(ow, oh), &wo).unwrap();
                 assert_eq!(a.raster.data.to_f64_vec(), b.raster.data.to_f64_vec());
             }
+            true
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn reads_with_threads_bound_workers_and_match_unbounded_reads() {
+        crate::par::alone(60, || {
+            use std::sync::atomic::Ordering::Relaxed;
+            let _serial = crate::block_cache::tests::cache_test_guard(0);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("with_threads.tif");
+            let (cols, rows, bands) = (160, 160, 3);
+            let data = sequence(DataType::U16, cols * rows * bands, 5);
+            write_tiled_tiff(&path, (cols, rows, bands), data.clone(), &[("INTERLEAVE", "PIXEL")]);
+            let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            let full = Window::full(cols, rows);
+            let options = WindowOptions::default();
+            assert!(matches!(reader.read_window_with_threads(full, &options, 0), Err(Error::InvalidArgument(_))));
+            assert!(matches!(reader.read_geotiff_samples_with_threads(full, &options, 0), Err(Error::InvalidArgument(_))));
+
+            let window = Window::new(10, 20, 130, 90);
+            let banded = WindowOptions { bands: vec![3, 1], overview: None };
+            let expected = reader.read_window(window, &banded).unwrap();
+            for cap in [1usize, 2, 4] {
+                crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+                let got = reader.read_window_with_threads(full, &options, cap).unwrap();
+                assert_eq!(got.raster.data.to_f64_vec(), data.to_f64_vec());
+                assert!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed) < cap, "max_threads {cap}");
+                let got = reader.read_window_with_threads(window, &banded, cap).unwrap();
+                assert_eq!(got.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec());
+                assert_eq!(got.geo_transform(), expected.geo_transform());
+                let samples = reader.read_geotiff_samples_with_threads(window, &banded, cap).unwrap();
+                assert_eq!(samples.to_f64_vec(), expected.raster.data.to_f64_vec());
+                assert_eq!(crate::geotiff::LIVE_CPU_WORKERS.load(Relaxed), 0);
+            }
+            // The cap ends with the call.
+            assert_eq!(crate::par::scoped_thread_limit(), None);
             true
         });
     }
