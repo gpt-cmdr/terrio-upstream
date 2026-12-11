@@ -87,7 +87,8 @@ pub fn fill_nodata(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> Result<Rast
     fill_nodata_in_bands(ds, o, None)
 }
 
-/// [`fill_nodata`], searching bands of `rows` rows in parallel (by default a few bands per thread).
+/// [`fill_nodata`], searching bands of `rows` rows in parallel (by default about 16 bands per
+/// thread, at most one per 8 rows).
 fn fill_nodata_in_bands(ds: &RasterDataset, o: &FillNodataOptions<'_>, rows: Option<usize>) -> Result<RasterDataset> {
     let r = &ds.raster;
     let (w, h) = (r.cols, r.rows);
@@ -171,11 +172,17 @@ fn fill_nodata_in_bands(ds: &RasterDataset, o: &FillNodataOptions<'_>, rows: Opt
         }
     }
     let mut filled = vec![false; n];
-    // Each row's search reads the donors above it (`top`) and the nearest original donor below it
-    // in each column (`below`), which a scan from the last row builds up. Bands of rows are filled
-    // in parallel, each from the `below` of the row under it, taken in one scan beforehand: each
-    // pixel sees exactly the donors that a single scan from the last row would give it.
-    let rows = rows.unwrap_or_else(|| h.div_ceil(crate::par::threads() * 16)).clamp(1, h);
+    // Each row's search reads the donors above it (`top`) and, in each column, the nearest original
+    // donor below it, which a scan from the last row builds up. Bands of rows are searched in
+    // parallel. Each starts from the nearest original donors below it, recorded by one scan from the
+    // last row beforehand, so each pixel sees exactly the donors that a single scan would give it.
+    // A record is a row per column: at most one band per 8 rows keeps them under an eighth of `top`.
+    let rows = rows
+        .unwrap_or_else(|| {
+            let threads = crate::par::threads();
+            h.div_ceil((threads * 16).min((h / 8).max(threads)).max(1))
+        })
+        .clamp(1, h);
     let mut starts = Vec::with_capacity(h.div_ceil(rows));
     last.fill(usize::MAX);
     for y in (0..h).rev() {
@@ -277,11 +284,11 @@ struct Search<'a> {
 
 impl Search<'_> {
     /// Fills the rows from `y0` of `values`, `valid` and `filled` (whole rows), from the last up.
-    /// `last` holds, for each column, the nearest original donor's row below the band.
-    fn fill_rows(&self, y0: usize, mut last: Vec<usize>, values: &mut [f32], valid: &mut [bool], filled: &mut [bool]) {
+    /// `below` holds, for each column, the row of the nearest original donor below the band.
+    fn fill_rows(&self, y0: usize, mut below: Vec<usize>, values: &mut [f32], valid: &mut [bool], filled: &mut [bool]) {
         let Self { w, max, limit, interpolation, data_type, raw, original, top, height } = *self;
-        let (off, h) = (y0 * w, y0 + values.len() / w);
-        for y in (y0..h).rev() {
+        let (off, end) = (y0 * w, y0 + values.len() / w);
+        for y in (y0..end).rev() {
             for x in 0..w {
                 let p = y * w + x;
                 if original[p] {
@@ -295,7 +302,7 @@ impl Search<'_> {
                     let left = x.saturating_sub(step);
                     let right = x.saturating_add(step).min(w - 1);
                     for (q, cx, cy) in
-                        [(0, left, top[y * w + left]), (1, left, last[left]), (2, right, top[y * w + right]), (3, right, last[right])]
+                        [(0, left, top[y * w + left]), (1, left, below[left]), (2, right, top[y * w + right]), (3, right, below[right])]
                     {
                         if cy == usize::MAX || (step == 0 && q >= 2) {
                             continue;
@@ -357,7 +364,7 @@ impl Search<'_> {
             // Only rows strictly below y belong to the lower quadrants.
             for x in 0..w {
                 if original[y * w + x] {
-                    last[x] = y;
+                    below[x] = y;
                 }
             }
         }
@@ -430,9 +437,10 @@ mod tests {
         assert_eq!(v, &[9_007_199_254_740_993, 0, 9_007_199_254_740_995]);
     }
 
-    /// Bands of any height, searched in parallel, give what one scan of the whole raster gives
-    /// (bands of all its rows): random holes and runs of them, NaN and finite nodata, masks, both
-    /// interpolations, distances that do and do not reach across bands, and smoothing.
+    /// Bands of any height, searched in parallel at any thread count, give what one scan of the whole
+    /// raster gives (one band of all its rows, the search before bands): random holes and voids
+    /// several rows tall, NaN, -9999 and integer nodata, masks, both interpolations, distances that do
+    /// and do not reach across bands, smoothing, and rasters of one row or one column.
     #[test]
     fn bands_of_rows_match_one_scan() {
         let mut state = 0x9e37_79b9_u32;
@@ -442,17 +450,22 @@ mod tests {
             state ^= state << 5;
             state
         };
-        for case in 0..60 {
-            let (w, h) = (1 + next() as usize % 40, 1 + next() as usize % 50);
-            let nodata = if case % 2 == 0 { f64::NAN } else { -9999.0 };
+        let bits = |d: &RasterDataset| super::super::band_f64(&d.raster, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for case in 0..64 {
+            let (w, h) = match case {
+                0 => (1, 37),
+                1 => (37, 1),
+                2 => (1, 1),
+                _ => (1 + next() as usize % 40, 1 + next() as usize % 50),
+            };
+            let (data_type, nodata) =
+                [(DataType::F32, f64::NAN), (DataType::F32, -9999.0), (DataType::I16, -9999.0), (DataType::U8, 255.0)][case % 4];
             let hole = next() % 4 + 1;
             let values: Vec<f64> = (0..w * h)
-                .map(|i| {
-                    // Isolated holes, and rows of them (a void several rows tall).
-                    if next() % 8 < hole || (i / w) % 9 < hole as usize / 2 { nodata } else { (next() % 1000) as f64 / 7.0 }
-                })
+                .map(|i| if next() % 8 < hole || (i / w) % 9 < hole as usize / 2 { nodata } else { (next() % 250) as f64 })
                 .collect();
-            let ds = source(values, w, h, Some(nodata));
+            let grid = Grid { width: w, height: h, geo_transform: [0.0, 1.0, 0.0, h as f64, 0.0, -1.0] };
+            let ds = build_raster(grid, vec![values], data_type, Some(nodata), &Default::default(), convert_value).unwrap();
             let mask: Vec<u8> = (0..w * h).map(|_| u8::from(next() % 3 != 0)).collect();
             for (interpolation, max_distance, smoothing_iterations, mask) in [
                 (Interpolation::InverseDistance, 100.0, 0, None),
@@ -462,13 +475,17 @@ mod tests {
                 (Interpolation::InverseDistance, 5.0, 3, Some(&mask[..])),
             ] {
                 let o = FillNodataOptions { mask, max_distance, interpolation, smoothing_iterations, ..Default::default() };
-                let one = fill_nodata_in_bands(&ds, &o, Some(h)).unwrap();
-                let bits = |d: &RasterDataset| super::super::band_f64(&d.raster, 0).iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-                for rows in [1, 2, 3, 7, h / 2 + 1] {
-                    let banded = fill_nodata_in_bands(&ds, &o, Some(rows)).unwrap();
-                    assert!(bits(&banded) == bits(&one), "case {case}, {w} x {h}, bands of {rows}, {o:?}");
+                let one = bits(&fill_nodata_in_bands(&ds, &o, Some(h)).unwrap());
+                for rows in [1, 2, 3, 7, h / 2 + 1, h + 5] {
+                    assert!(
+                        bits(&fill_nodata_in_bands(&ds, &o, Some(rows)).unwrap()) == one,
+                        "case {case}, {w} x {h}, bands of {rows}, {o:?}"
+                    );
                 }
-                assert!(bits(&fill_nodata(&ds, &o).unwrap()) == bits(&one), "case {case}");
+                for threads in [1, 2, 3, 8] {
+                    let filled = crate::par::with_thread_limit(threads, || fill_nodata(&ds, &o)).unwrap();
+                    assert!(bits(&filled) == one, "case {case}, {threads} threads, {o:?}");
+                }
             }
         }
     }
