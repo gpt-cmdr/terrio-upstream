@@ -113,7 +113,11 @@ downloaded as before when the shapefile has no usable `.shx` or `.qix` (missing,
 another number of shapes), when there is no bbox, and, without `max`, when the records and rows
 would cost as much as half of the `.shp` and `.dbf`, counting each request as 16 KiB and the blocks around each
 record (a box over a large share of an unsorted shapefile). `terrio.list_layers` of such a URL
-requests the first bytes of the `.shp` only. The read by range needs the `.shp`, `.shx`, `.dbf`
+requests the first bytes of the `.shp` only, and `terrio info` (and `terrio.info`, without layers or
+open options) the headers of the `.shp`, `.shx` and `.dbf` and the whole `.prj` and `.cpg`, in one
+round, with no `.qix` needed: the feature count is the `.shx`'s and the extent the `.shp` header's,
+as `ogrinfo -so` reports them (see [`info`](cli.md#info)); a type with Z or M values also requests
+its first records. The read by range needs the `.shp`, `.shx`, `.dbf`
 and `.qix` (requested in the case of the `.shp`'s extension: `FOO.SHP` takes `FOO.QIX`), and takes
 the `.prj` and `.cpg` when they are there (a 404 or 403 for either reads as absent, as a download
 does). When any of the four is missing, any other request for a sidecar fails (a 403 or 410 as well
@@ -121,13 +125,17 @@ as a 404 or a 503 for the four, any status but 404 and 403 for the `.prj` and `.
 of the read fails, the files are downloaded exactly as for any shapefile, whatever the read had
 fetched.
 
-A FlatGeobuf file at a URL whose file name ends in `.fgb`, converted by `terrio convert` or
-`terrio.convert` to an output written as a stream, is downloaded once without its spatial index
-(its first bytes, then its features in one request) to a temporary file, which the conversion
-reads a chunk of features at a time; `--spat` filters the features as they are read. A library
-read given a spatial filter (`VectorOpenOptions::spatial_filter`) reads the index by range requests
-and fetches only the features found; without a spatial filter, `terrio.open_stream` and
-`terrio.open_vector` of a FlatGeobuf URL download the whole file first.
+A FlatGeobuf file at a URL whose file name ends in `.fgb` (not a feature service's request),
+converted by `terrio convert` or `terrio.convert` to an output written as a stream, or opened by
+`terrio.open_stream` without a bbox, is downloaded without its spatial index (its first bytes,
+then its features in one request) to a temporary file, which the conversion or the stream reads a
+chunk of features at a time; `--spat` filters the features as they are read. A conversion
+downloads it once. A stream whose Arrow schema depends on the values (a geometry encoding other
+than WKB, or date fields) opens the URL twice, once to profile the layer, each time from a copy
+of its own. A read given a spatial filter
+(`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
+reads the index by range requests and fetches only the features found; without one,
+`terrio.open_vector` of a FlatGeobuf URL downloads the whole file first.
 
 A GeoJSON, GeoJSON text sequence or CSV file at a URL (or in S3) whose file name ends in
 `.geojson`, `.geojsonl`, `.geojsons`, `.geojsonseq`, `.csv` or `.tsv` (a query string aside) is
@@ -505,17 +513,18 @@ none of its misses, so that the next open looks for the store again. A v2 store 
 metadata keeps its misses as any other store, but for its `.zmetadata`, looked for again at each
 open in case the store was being written; an array added later to such a store is found once a
 `.zmetadata` lists it, or after the cache is cleared. An object written or deleted through terrio is
-dropped from the cache, as GDAL does. The region of an S3 bucket that a Zarr store or a STAC object
-learned from a redirect (when `AWS_REGION` names another region, or none) is kept too, as GDAL keeps
-it, and used over `AWS_REGION` by the bucket's stores and STAC objects opened later: they send their
-requests to the regional endpoint from the first, unless `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN` keeps
-their reads on their origin. Single files (GeoTIFF and other range reads) learn a bucket's region
-again at each open. A 403 is kept as missing only for a request that sends no credentials; a failed
-request, and a document whose body is not JSON, are not kept. Documents are not kept under a STAC
-asset read policy, nor when a response came from another origin than the store's URL. Unlike a
-GeoTIFF's cached header, which a later range request to the same URL checks against its validator, a
-store's metadata is never requested again to compare: its chunks are read as they are on the server,
-whatever the cached metadata says, until `clear_http_cache()` runs.
+dropped from the cache, as GDAL does. The region of an S3 bucket learned from a redirect (when
+`AWS_REGION` names another region, or none) is kept too, as GDAL keeps it, until the cache is
+cleared, and used over `AWS_REGION` by the bucket's stores, STAC objects and single files (GeoTIFF
+and other range reads) opened later: they send their requests to the regional endpoint from the
+first, unless `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN` keeps their reads on their origin. A single file of
+a bucket that has moved since is followed to its new region, which is kept instead. A 403 is kept as
+missing only for a request that sends no credentials; a failed request, and a document whose body is
+not JSON, are not kept. Documents are not kept under a STAC asset read policy, nor when a response
+came from another origin than the store's URL. Unlike a GeoTIFF's cached header, which a later range
+request to the same URL checks against its validator, a store's metadata is never requested again to
+compare: its chunks are read as they are on the server, whatever the cached metadata says, until
+`clear_http_cache()` runs.
 
 Bodies fetched whole are capped: a JSON document at `CPL_JSON_MAX_SIZE` (GDAL's 100 MB), a page of
 an object store's listing (remote Zarr groups) at 64 MiB, a STAC signing token response at 64 KiB.

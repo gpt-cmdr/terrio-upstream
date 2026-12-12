@@ -314,7 +314,14 @@ fn stats(map: &Mutex<BTreeMap<String, FetchStats>>) -> std::sync::MutexGuard<'_,
     map.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The requests made over HTTP by this process so far, and the bytes received and sent.
+/// The requests made over HTTP by this process so far, and the bytes received and sent. A request
+/// that failed after it may have reached the server (abandoned by a stopped read, timed out or
+/// reset, or its body cut short) is counted with the bytes it received, and no bytes sent unless
+/// it was answered; one whose host did not resolve, or that could not connect (refused,
+/// unreachable or not permitted) is not. Counted as possibly sent: a whole-request timeout
+/// wherever it fired, connecting included; a protocol error, which may come before sending; a
+/// pooled connection the server had already closed. A TLS failure is not counted, though one
+/// after the handshake follows a request sent.
 pub fn fetch_stats() -> FetchStats {
     FetchStats {
         requests: REQUESTS.load(Ordering::Relaxed),
@@ -363,6 +370,46 @@ fn record_discarded(url: &str, name: &str, response: ureq::http::Response<ureq::
     let mut body = Vec::new();
     let _ = response.into_body().into_reader().take(1 << 20).read_to_end(&mut body);
     record_request(url, name, body.len() as u64, sent);
+}
+
+/// Whether a request that failed with `e` may have reached the server: an error of sending it or
+/// of its response, not one raised before it was sent (an invalid URL or header) nor a failure to
+/// resolve its host, to connect (refused or unreachable) or to set up TLS (mostly the handshake's).
+fn may_have_been_sent(e: &ureq::Error) -> bool {
+    match e {
+        _ if is_tls_error(e) => false,
+        // a whole-request timeout counts wherever it fired: ureq does not say in which phase
+        ureq::Error::Timeout(t) => !matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect),
+        // a lookup that failed, the kinds ureq gives a connect that every address of the host
+        // refused or could not route, and a connect the system did not permit (a connect that
+        // timed out is `Timeout::Connect`)
+        ureq::Error::Io(err) => {
+            !is_lookup_failure(err)
+                && !matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::NetworkDown
+                        | io::ErrorKind::AddrNotAvailable
+                )
+        }
+        ureq::Error::Protocol(_)
+        | ureq::Error::LargeResponseHeader(..)
+        | ureq::Error::BodyExceedsLimit(_)
+        | ureq::Error::Decompress(..)
+        | ureq::Error::BodyStalled => true,
+        _ => false,
+    }
+}
+
+/// Whether `err` is a failed host lookup: ureq passes on the system resolver's error as is, std's
+/// "failed to lookup address information" (`getaddrinfo`), or Windows' `WSAHOST_NOT_FOUND`,
+/// `WSATRY_AGAIN` and `WSANO_DATA`.
+fn is_lookup_failure(err: &io::Error) -> bool {
+    err.to_string().starts_with("failed to lookup address information")
+        || (cfg!(windows) && matches!(err.raw_os_error(), Some(11001 | 11002 | 11004)))
 }
 
 /// Counts a response that returned `bytes` of body for a request to `url`, for the file `name`
@@ -903,6 +950,24 @@ impl Client {
         })
     }
 
+    /// Sends this S3 object's requests to the region an earlier request learned for its bucket
+    /// ([`S3_REGIONS`]), where its redirects may go. The region is taken as a configured one is:
+    /// a bucket that has moved since names its new region, which is followed once and kept.
+    /// Returns the region taken.
+    fn use_learned_region(&mut self) -> Option<String> {
+        let Remote::S3(object) = &self.remote else { return None };
+        let region = learned_region(object)?;
+        let next = object.url(Some(&region));
+        if !self.redirects.allow(&self.url, &next) {
+            return None;
+        }
+        let auth = self.s3.as_mut()?;
+        auth.region = Some(region.clone());
+        self.response_url.clone_from(&next);
+        self.url = next;
+        Some(region)
+    }
+
     /// The file's key in the process-wide cache ([`FILE_CACHE`]): its URL, and a digest of the
     /// headers and credentials its requests carry (resolved when the client was created, as every
     /// request sends them), of where its redirects may lead and of its TLS settings, so that bytes
@@ -924,7 +989,14 @@ impl Client {
             h.update(format!("{}\n{}\n{:?}\n", c.access_key_id, c.secret_access_key, c.session_token).as_bytes());
         }
         let digest: String = h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect();
-        format!("{} {digest}", self.url)
+        // An S3 object under its URL at the bucket's default endpoint, whichever region its
+        // requests go to: the region learned or discovered on the way does not change its key.
+        // What is cached under it is still taken only by a client whose responses come from the
+        // same origin (`FileCache::document`, `Shared::load_cached_block`); another refetches it.
+        match &self.remote {
+            Remote::S3(object) => format!("{} {digest}", object.url(None)),
+            Remote::Url(_) => format!("{} {digest}", self.url),
+        }
     }
 
     /// Sends a `GET` with a `Range` header value (`bytes=0-99`, `bytes=-16`), if any. With
@@ -994,6 +1066,13 @@ impl Client {
                     Err(e) => eprintln!("terrio: GET {} ({range}{signed}) -> {e}", redact(&url)),
                 }
             }
+            // A request that failed once it may have reached the server, abandoned (cancelled) or
+            // not answered, is counted too, with no body received.
+            if let Err(e) = &result
+                && may_have_been_sent(e)
+            {
+                record_fetch(&self.url, &self.stats_name(), 0);
+            }
             let response = match result {
                 Ok(r) => r,
                 Err(e) if attempt < self.options.max_retry && transient(&e) => {
@@ -1027,6 +1106,7 @@ impl Client {
                 if !self.redirects.allow(&self.url, &next) {
                     return Err(redirect_refused(self.redirects, &self.url, &next));
                 }
+                learn_region(object, &region);
                 auth.discovered = true;
                 auth.region = Some(region);
                 self.url = next;
@@ -1171,6 +1251,8 @@ impl Client {
                 Some((_, len)) if status == 206 => Some(len),
                 Some((first, len)) if status == 200 && content_range.is_none() => {
                     if first != 0 || declared.is_some_and(|n| n > len.saturating_mul(10)) {
+                        // Not read: a request with no body received.
+                        record_fetch(&self.url, &self.stats_name(), 0);
                         return Err(Error::Http(format!("{}: range downloading not supported by this server", redact(&self.url))));
                     }
                     Some(len.saturating_mul(10))
@@ -1209,6 +1291,9 @@ impl Client {
                 Some(limit) => reader.take(limit.saturating_add(1)).read_to_end(&mut data),
                 None => { reader }.read_to_end(&mut data),
             };
+            // Counted whatever the read's outcome, with the bytes received: a body that failed or
+            // was abandoned part way too.
+            record_fetch(&self.url, &self.stats_name(), data.len() as u64);
             match read {
                 Ok(_) => {}
                 Err(ref e) if !is_tls_io(e) && attempt < self.options.max_retry => {
@@ -1225,10 +1310,8 @@ impl Client {
             if let Some(cap) = cap
                 && data.len() as u64 > cap
             {
-                record_fetch(&self.url, &self.stats_name(), data.len() as u64);
                 return Err(over_cap(&self.url, cap));
             }
-            record_fetch(&self.url, &self.stats_name(), data.len() as u64);
             if self.options.log {
                 eprintln!("terrio:   received {} bytes", data.len());
             }
@@ -1265,11 +1348,9 @@ impl Client {
         }
         let mut body = response.into_body().into_reader().take(want.saturating_add(1));
         let n = io::copy(&mut body, out);
-        let n = match n {
-            Ok(n) => n,
-            Err(e) => return Err(http_io_error(&self.url, e)),
-        };
-        record_fetch(&self.url, &self.stats_name(), n);
+        // the bytes received, also when the copy failed part way
+        record_fetch(&self.url, &self.stats_name(), want.saturating_add(1) - body.limit());
+        let n = n.map_err(|e| http_io_error(&self.url, e))?;
         if self.options.log {
             eprintln!("terrio:   received {n} bytes");
         }
@@ -1851,22 +1932,13 @@ impl ObjectFetcher {
         }
         // A region an earlier open learned for the bucket, where this client's redirects may go:
         // looked up by the fetcher's first client, and kept as the fetcher's own.
-        if let (None, Remote::S3(object)) = (known, remote)
+        if known.is_none()
+            && matches!(remote, Remote::S3(_))
             && !self.learned_looked_up.swap(true, Ordering::Relaxed)
-            && let Some(region) = learned_region(object)
+            && let Some(region) = client.use_learned_region()
+            && let Ok(mut learned) = self.region.lock()
         {
-            let next = object.url(Some(&region));
-            if client.redirects.allow(&client.url, &next)
-                && let Some(auth) = client.s3.as_mut()
-            {
-                if let Ok(mut known) = self.region.lock() {
-                    *known = Some(region.clone());
-                }
-                auth.region = Some(region);
-                auth.discovered = true;
-                client.response_url.clone_from(&next);
-                client.url = next;
-            }
+            *learned = Some(region);
         }
         client
     }
@@ -1895,7 +1967,7 @@ impl ObjectFetcher {
             if let Some(hit) = cache.document(&key, &client.url) {
                 return Ok(hit.map(|bytes| bytes.to_vec()));
             }
-            Some((key, cache.document_epoch, client.url.clone()))
+            Some((key, cache.document_epoch))
         } else {
             None
         };
@@ -1908,15 +1980,11 @@ impl ObjectFetcher {
             return Err(self.record_change(&client.url));
         }
         let fetched = fetched?;
-        if let Some((key, epoch, asked)) = &shared
+        if let Some((key, epoch)) = &shared
             && !client.crossed_origin.load(Ordering::Relaxed)
         {
             // Decided before the lock is taken, from the settings the key was made of.
             let anonymous = client.headers.is_empty() && !client.s3.as_ref().is_some_and(|auth| auth.creds.is_some());
-            // Stored under the key of the URL fetched: the regional one when the bucket's region
-            // was learned on the way, as the next open's requests go there from the first.
-            let learned = (client.url != *asked).then(|| client.cache_key());
-            let key = learned.as_ref().unwrap_or(key);
             let mut cache = file_cache();
             if cache.document_epoch == *epoch {
                 match fetched.status {
@@ -1942,9 +2010,6 @@ impl ObjectFetcher {
             && let Ok(mut known) = self.region.lock()
         {
             *known = Some(r.clone());
-            if let Remote::S3(object) = remote {
-                learn_region(object, r);
-            }
         }
         match (fetched.status, range) {
             (403 | 404, _) => Ok(None),
@@ -2321,6 +2386,7 @@ pub(crate) fn with_reader_status<T>(
 ) -> Result<T> {
     let mut client = Client::new(remote, HttpOptions::from_env());
     client.service_errors = service_errors;
+    client.use_learned_region();
     let response = client.send_range(None)?;
     let status = response.status().as_u16();
     let mut reader = MeasuredReader { inner: response.into_body().into_reader(), bytes: 0 };
@@ -2364,6 +2430,7 @@ pub(crate) fn get_capped_response(remote: &Remote, cap: u64, redirects: Redirect
     let mut client = Client::new(remote, HttpOptions::from_env());
     client.body_cap = Some(cap);
     client.redirects = redirects;
+    client.use_learned_region();
     let body = client.fetch(None)?.data;
     Ok(JsonResponse { body, url: client.response_url })
 }
@@ -2543,6 +2610,13 @@ pub(crate) fn request_response(
                 Err(e) => eprintln!("terrio: {method} {} -> {e}", redact(&url)),
             }
         }
+        // As [`Client::send_range`] counts it: a request that failed once it may have been sent,
+        // with no bytes sent, as how much of its body left is not known.
+        if let Err(e) = &result
+            && may_have_been_sent(e)
+        {
+            record_request(asked, &name, 0, 0);
+        }
         let response = match result {
             Ok(r) => r,
             Err(e) if attempt < options.max_retry && transient(&e) => {
@@ -2593,8 +2667,10 @@ pub(crate) fn request_response(
             continue;
         }
         let mut data = Vec::new();
-        response.into_body().into_reader().take(cap.saturating_add(1)).read_to_end(&mut data).map_err(|e| http_io_error(&url, e))?;
+        let read = response.into_body().into_reader().take(cap.saturating_add(1)).read_to_end(&mut data);
+        // counted with the bytes received, also when the body failed part way
         record_request(asked, &name, data.len() as u64, sent);
+        read.map_err(|e| http_io_error(&url, e))?;
         if data.len() as u64 > cap {
             return Err(over_cap(&url, cap));
         }
@@ -2875,12 +2951,12 @@ pub(crate) fn forget_object(remote: &Remote) {
 }
 
 /// The regions of S3 buckets learned from their endpoints' redirects (`x-amz-bucket-region`) by
-/// [`ObjectFetcher`]s (remote Zarr stores, STAC objects), by the bucket's URL at the default
-/// endpoint ([`s3_bucket_key`]): a later [`ObjectFetcher`] of the bucket sends its requests to the
-/// regional endpoint from the first, as GDAL 3.13.3 keeps the regions it learned
-/// (`VSIS3UpdateParams`) until `VSICurlClearCache` ([`clear_cache`]). Readers of single files
-/// ([`RangeReader`], [`Client::new`]) neither use nor record them: they learn a bucket's region at
-/// each open.
+/// the reads of this module, by the bucket's URL at the default endpoint ([`s3_bucket_key`]): a
+/// later [`ObjectFetcher`] (remote Zarr stores, STAC objects), [`RangeReader`] (single files),
+/// whole read, stat or listing of the bucket sends its requests to the regional endpoint from the
+/// first ([`Client::use_learned_region`]), as GDAL 3.13.3 keeps the regions it learned
+/// (`VSIS3UpdateParams`) until `VSICurlClearCache` ([`clear_cache`]). Writes and deletes
+/// ([`store`]) discover a bucket's region on their own, and neither use nor record these.
 static S3_REGIONS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 /// The key of a bucket in [`S3_REGIONS`]: its URL at the endpoint and in the style the options set.
@@ -3286,14 +3362,16 @@ impl RangeReader {
         let mut client = Client::new(remote, options);
         client.redirects = redirects;
         client.body_cap = cap;
+        client.use_learned_region();
         client.check_asset_request(&client.url.clone())?;
+        let file_key = client.cache_key();
         let key = if is_subfile {
             match limit {
-                Some(len) => format!("{}\nsubfile:{offset}:{len}", client.cache_key()),
-                None => format!("{}\nsubfile:{offset}:eof", client.cache_key()),
+                Some(len) => format!("{file_key}\nsubfile:{offset}:{len}"),
+                None => format!("{file_key}\nsubfile:{offset}:eof"),
             }
         } else {
-            client.cache_key()
+            file_key
         };
         let mut shared = Shared {
             client,
@@ -4346,6 +4424,16 @@ impl parquet::file::reader::ChunkReader for RangeReader {
 /// ranges, and records each request's `Range` header (`None` without one). Returns its base URL.
 #[cfg(test)]
 pub(crate) fn test_server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    test_server_failing(data, |_, _| false)
+}
+
+/// A [`test_server`] that answers a range request `(first, last)` with status 503 when `fail`
+/// returns true for it.
+#[cfg(test)]
+pub(crate) fn test_server_failing(
+    data: Vec<u8>,
+    mut fail: impl FnMut(usize, usize) -> bool + Send + 'static,
+) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -4371,6 +4459,9 @@ pub(crate) fn test_server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<Option<String
                 Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
             });
             let response = match parsed {
+                Some((a, b)) if fail(a, b) => {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                }
                 Some((a, b)) if a < data.len() => {
                     let b = b.min(data.len() - 1);
                     let head = format!(
@@ -5637,6 +5728,182 @@ pub(crate) mod tests {
             assert!(asked.contains(&failed), "{failure}: {asked:?}");
             assert!(!asked.contains(&(runs[8].0 as usize)), "{failure}: none sent after the failure: {asked:?}");
         }
+    }
+
+    #[test]
+    fn abandoned_parallel_requests_are_counted() {
+        // One run is refused while the other is unanswered: the fetch fails and abandons the
+        // unanswered request. Every request the server saw is counted for the file, the
+        // abandoned one included, with no bytes received.
+        let _serial = stats_test_guard();
+        let runs = separate_runs(2);
+        // the first run, stored first, fails: the second is then abandoned in flight
+        let (refused, stalled) = (runs[0].0 as usize, runs[1].0 as usize);
+        let release = Arc::new(AtomicBool::new(false));
+        let server_release = release.clone();
+        let (url, gate) = serve_gated(test_data(), move |first, gate| {
+            if first == stalled {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !server_release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else if first == refused {
+                gate.wait_until(|seen| seen.firsts.contains(&stalled), Duration::from_secs(10));
+                return 416;
+            }
+            206
+        });
+        let r = RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+        let name = format!("/vsicurl/{url}");
+        let counted = || fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes));
+        let (_, opened_bytes) = counted().unwrap();
+        let started = Instant::now();
+        let result = r.prefetch(&runs);
+        let promptly = started.elapsed() < Duration::from_secs(10);
+        release.store(true, Ordering::SeqCst);
+        assert!(result.is_err() && promptly, "the fetch must fail without waiting for the stalled response");
+        // every request the server saw, the open's included
+        let sent = gate.seen.lock().unwrap().firsts.clone();
+        assert!(sent.contains(&stalled) && sent.contains(&refused), "{sent:?}");
+        assert_eq!(counted(), Some((sent.len() as u64, opened_bytes)), "requests and bytes counted against those sent: {sent:?}");
+    }
+
+    #[test]
+    fn responses_cut_short_are_counted_with_their_bytes() {
+        // Each response sends 10 of its 100 bytes and closes: every attempt, retried or the last,
+        // is counted with the bytes it received.
+        let _serial = stats_test_guard();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_served = served.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                server_served.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/1000\r\nContent-Length: 100\r\n\r\n0123456789");
+            }
+        });
+        let opts = HttpOptions { max_retry: 2, ..options() };
+        for streamed in [false, true] {
+            served.store(0, Ordering::SeqCst);
+            let url = format!("{base}/cut-{streamed}");
+            let mut client = Client::new(&Remote::Url(url.clone()), opts.clone());
+            let result = if streamed {
+                client.stream_range(0, 99, None, &mut Vec::new()).map(drop)
+            } else {
+                client.fetch_range_limited(Some("bytes=0-99".to_string()), None).map(drop)
+            };
+            assert!(result.is_err(), "streamed={streamed}");
+            let n = served.load(Ordering::SeqCst) as u64;
+            assert!(n >= 1, "streamed={streamed}");
+            let name = format!("/vsicurl/{url}");
+            let counted = fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes));
+            assert_eq!(counted, Some((n, 10 * n)), "streamed={streamed}: {n} responses sent");
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_is_not_counted() {
+        // Nothing listens on the port: no request reached a server, none is counted.
+        let _serial = stats_test_guard();
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/refused");
+        let mut client = Client::new(&Remote::Url(url.clone()), HttpOptions { max_retry: 2, ..options() });
+        assert!(client.fetch_range_limited(Some("bytes=0-99".to_string()), None).is_err());
+        let name = format!("/vsicurl/{url}");
+        assert!(fetch_stats_by_file().iter().all(|(n, _)| n != &name), "{:?}", fetch_stats_by_file());
+    }
+
+    /// A server that reads each request's head (and a declared body) and answers it with `answer`
+    /// as is, then closes the connection; with the number of requests it read.
+    pub(crate) fn serve_raw(answer: &'static [u8]) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_served = served.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    line.clear();
+                }
+                let _ = (&mut reader).take(length).read_to_end(&mut Vec::new());
+                server_served.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(answer);
+            }
+        });
+        (base, served)
+    }
+
+    /// The requests and bytes received counted for the file at `url`.
+    pub(crate) fn counted_for(url: &str) -> Option<(u64, u64)> {
+        let name = format!("/vsicurl/{url}");
+        fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes))
+    }
+
+    #[test]
+    fn a_host_that_does_not_resolve_is_not_counted() {
+        // `.invalid` never resolves (RFC 6761): no request reached a server, none is counted, for
+        // the range reads and the JSON requests.
+        let _serial = stats_test_guard();
+        let url = "http://nonexistent.invalid/a.tif".to_string();
+        let mut client = Client::new(&Remote::Url(url.clone()), HttpOptions { max_retry: 2, ..options() });
+        assert!(client.fetch_range_limited(Some("bytes=0-99".to_string()), None).is_err());
+        assert_eq!(counted_for(&url), None);
+        let url = "http://nonexistent.invalid/search".to_string();
+        crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "2"), ("GDAL_HTTP_RETRY_DELAY", "0.001")], || {
+            assert!(get_json_response(&url, "application/json", 1 << 20).is_err());
+        });
+        assert_eq!(counted_for(&url), None);
+    }
+
+    #[test]
+    fn json_requests_unanswered_or_cut_short_are_counted() {
+        // A request whose connection closes before an answer, and one whose answer stops at 10 of
+        // its 100 bytes: each is counted, with the bytes it received.
+        let _serial = stats_test_guard();
+        for (answer, bytes) in [(&b""[..], 0), (b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789", 10)] {
+            let (base, served) = serve_raw(answer);
+            let url = format!("{base}/search");
+            crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "0")], || {
+                assert!(get_json_response(&url, "application/json", 1 << 20).is_err());
+            });
+            assert_eq!(served.load(Ordering::SeqCst), 1);
+            assert_eq!(counted_for(&url), Some((1, bytes)), "{bytes} bytes received");
+            // A POST unanswered counts no bytes sent (how much of its body left is not known); one
+            // cut short was answered, so its whole body was sent.
+            let url = format!("{base}/post");
+            crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "0")], || {
+                assert!(request_response("POST", &url, Some(&[7; 32]), &[], 1 << 20, Redirects::SameOrigin).is_err());
+            });
+            let name = format!("/vsicurl/{url}");
+            let sent = fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes, s.sent_bytes));
+            assert_eq!(sent, Some((1, bytes, if bytes == 0 { 0 } else { 32 })), "{bytes} bytes received");
+        }
+    }
+
+    #[test]
+    fn a_range_refused_by_a_server_that_ignores_ranges_is_counted() {
+        // A 200 for a range that does not start the file is refused before its body is read.
+        let _serial = stats_test_guard();
+        let (url, count) = serve(test_data(), Mode::NoRanges);
+        let mut client = Client::new(&Remote::Url(url.clone()), options());
+        let error = client.fetch_range_limited(Some("bytes=100-199".to_string()), None).map(drop).unwrap_err().to_string();
+        assert!(error.contains("range downloading not supported"), "{error}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(counted_for(&url), Some((1, 0)));
     }
 
     #[test]
@@ -7331,6 +7598,8 @@ pub(crate) mod tests {
     /// followed to its regional endpoint.
     #[test]
     fn a_bucket_region_that_is_not_a_region_name_reaches_no_other_host() {
+        // The region learned at the end is kept for the process: not left to other tests.
+        let _serial = cache_test_guard();
         let refused = [
             "evil.example",
             "evil.example/x?",
@@ -7368,6 +7637,7 @@ pub(crate) mod tests {
         let mut client = amazon_client(agent);
         let got = client.fetch(Some((0, 99))).map(|f| f.data);
         crate::config::pop_scope();
+        clear_cache();
         assert_eq!(got.unwrap(), b"data");
         let expected = ["bucket.s3.amazonaws.com:80", "bucket.s3.us-west-2.amazonaws.com:80"];
         assert_eq!(*targets.lock().unwrap(), expected.map(String::from).to_vec());
@@ -7419,6 +7689,119 @@ pub(crate) mod tests {
         assert_eq!(cleared.2, first.2);
         // The region learned is not left to other tests' fetchers of `bucket`.
         clear_cache();
+    }
+
+    /// A single file opened in a bucket whose region an earlier open learned sends its requests
+    /// there from the first, as a reopened store's do: a server answering with the bucket's
+    /// region (`x-amz-bucket-region`) until a request is signed for it sees one request per open,
+    /// not two.
+    #[test]
+    fn a_file_opened_in_a_bucket_whose_region_was_learned_requests_it_directly() {
+        let _serial = cache_test_guard();
+        clear_cache();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let signed_for: Arc<Mutex<Vec<String>>> = Arc::default();
+        let record = signed_for.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let head = read_head(&mut BufReader::new(stream.try_clone().unwrap()));
+                let auth = head.iter().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).cloned().unwrap_or_default();
+                // `Credential=<key>/<date>/<region>/s3/aws4_request`.
+                let region = auth.split('/').nth(2).unwrap_or_default().to_string();
+                let answer = if region == "eu-west-1" {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
+                } else {
+                    "HTTP/1.1 301 Moved Permanently\r\nx-amz-bucket-region: eu-west-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                record.lock().unwrap().push(region);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        let scope = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        crate::config::push_scope(HashMap::from([
+            scope("AWS_S3_ENDPOINT", &host),
+            scope("AWS_HTTPS", "NO"),
+            scope("AWS_VIRTUAL_HOSTING", "FALSE"),
+            scope("AWS_ACCESS_KEY_ID", "AKID"),
+            scope("AWS_SECRET_ACCESS_KEY", "secret"),
+            scope("AWS_REGION", "us-east-1"),
+        ]));
+        let object = |key: &str| Remote::S3(S3Object { bucket: "bucket".to_string(), key: key.to_string() });
+        let open = |key: &str| {
+            let mut r = RangeReader::open_with(&object(key), options()).unwrap();
+            let data = read_range(&mut r, 0, 4);
+            (data, std::mem::take(&mut *signed_for.lock().unwrap()))
+        };
+        let first = open("a.tif");
+        let second = open("b.tif");
+        // A stat and a listing of the bucket go there too.
+        let stat = store::stat(&object("e.tif")).map(|s| s.is_some());
+        let stat_signed = std::mem::take(&mut *signed_for.lock().unwrap());
+        let listed = list_subdirectories(&Directory::S3 { bucket: "bucket".into(), prefix: "p".into() }).map(|_| ());
+        let listing_signed = std::mem::take(&mut *signed_for.lock().unwrap());
+        // A region learned before the bucket moved: followed to the bucket's new one, kept instead.
+        learn_region(&S3Object { bucket: "bucket".to_string(), key: String::new() }, "us-west-2");
+        let moved = open("c.tif");
+        let after = open("d.tif");
+        crate::config::pop_scope();
+        clear_cache();
+        assert_eq!(first, (b"data".to_vec(), vec!["us-east-1".to_string(), "eu-west-1".to_string()]));
+        assert_eq!(second, (b"data".to_vec(), vec!["eu-west-1".to_string()]));
+        assert!(stat.unwrap());
+        assert!(listed.is_ok(), "{listed:?}");
+        assert_eq!((stat_signed, listing_signed), (vec!["eu-west-1".to_string()], vec!["eu-west-1".to_string()]));
+        assert_eq!(moved, (b"data".to_vec(), vec!["us-west-2".to_string(), "eu-west-1".to_string()]));
+        assert_eq!(after, (b"data".to_vec(), vec!["eu-west-1".to_string()]));
+        // On Amazon's endpoints the learned region is another host: taken only where the client's
+        // redirects may go.
+        crate::config::push_scope(amazon_scope());
+        learn_region(&S3Object { bucket: "bucket".to_string(), key: String::new() }, "us-west-2");
+        let mut same_origin = amazon_client(agent(&options()));
+        same_origin.redirects = Redirects::SameOriginRead;
+        let refused = (same_origin.use_learned_region(), same_origin.url.clone());
+        let mut any = amazon_client(agent(&options()));
+        any.redirects = Redirects::Any;
+        let taken = (any.use_learned_region(), any.url.clone());
+        crate::config::pop_scope();
+        clear_cache();
+        assert_eq!(refused, (None, "http://bucket.s3.amazonaws.com/key.tif".to_string()));
+        assert_eq!(taken, (Some("us-west-2".to_string()), "http://bucket.s3.us-west-2.amazonaws.com/key.tif".to_string()));
+    }
+
+    /// An S3 object is kept in the process-wide cache under its URL at the bucket's default
+    /// endpoint, whichever region its requests go to: a file opened with a learned region, or one
+    /// whose region a request discovers, has the key its open stored it under, which a GRIB
+    /// reader's fetcher compares its own requests' with and drops when the file changes.
+    #[test]
+    fn an_s3_object_has_one_cache_key_in_every_region() {
+        let _serial = cache_test_guard();
+        clear_cache();
+        let (agent, _) = serve_proxy(|target| match target {
+            "bucket.s3.amazonaws.com:80" => {
+                "HTTP/1.1 301 Moved Permanently\r\nx-amz-bucket-region: us-west-2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            _ => "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
+                .to_string(),
+        });
+        crate::config::push_scope(amazon_scope());
+        let mut discovering = amazon_client(agent.clone());
+        let before = discovering.cache_key();
+        let fetched = discovering.fetch(Some((0, 3))).map(|f| f.data);
+        let discovered = (discovering.url.clone(), discovering.cache_key());
+        let mut learning = amazon_client(agent);
+        learning.redirects = Redirects::Any;
+        let default_key = learning.cache_key();
+        learning.use_learned_region();
+        let learned = (learning.url.clone(), learning.cache_key());
+        crate::config::pop_scope();
+        clear_cache();
+        assert_eq!(fetched.unwrap(), b"data");
+        let regional = "http://bucket.s3.us-west-2.amazonaws.com/key.tif".to_string();
+        assert_eq!(discovered, (regional.clone(), before));
+        assert_eq!(learned, (regional, default_key));
     }
 
     #[test]
