@@ -612,7 +612,10 @@ impl Average {
 
 /// Runtime-dispatched x86-64 AVX2 / AVX-512F 2x2 AVERAGE reduction kernels.
 ///
-/// Every path preserves 0 ULP bitwise equality with [`Average::row_scalar`]:
+/// Every path gives the bits of [`Average::row_scalar`], except the sign and payload of a NaN
+/// made from two different NaNs (or from infinities of both signs) in one window: x86 keeps the
+/// NaN of an addition's first operand, and the compiler may order the operands of either path
+/// either way, so a NaN is still a NaN but not always the same one:
 /// - Unmasked `f32` (`in_group`) uses exact IEEE-754 mul/add in GDAL's order
 ///   `((0.25f32 * a + 0.25f32 * c) + (0.25f32 * b + 0.25f32 * d))` without FMA contraction.
 /// - Masked 2x2 paths use exact `(+0.0 + (a_m + b_m)) + (c_m + d_m)` in `f64`, then exact
@@ -1385,9 +1388,13 @@ mod tests {
         out
     }
 
+    /// The same bits, or both NaN (see the `simd` module for why a NaN's sign and payload may differ).
     fn assert_bits_eq(actual: &[f64], expected: &[f64], context: &str) {
         assert_eq!(actual.len(), expected.len(), "{context}: length mismatch");
         for (i, (&a, &b)) in actual.iter().zip(expected.iter()).enumerate() {
+            if a.is_nan() && b.is_nan() {
+                continue;
+            }
             assert_eq!(
                 a.to_bits(),
                 b.to_bits(),
@@ -1537,6 +1544,10 @@ mod tests {
         set(&mut r0, &mut r1, &mut v0, &mut v1, 9, [sub, sub, -sub, sub], [true, true, true, true]);
         // Valid NaN propagation
         set(&mut r0, &mut r1, &mut v0, &mut v1, 10, [f32::NAN as f64, 1.0, 2.0, 3.0], [true, true, true, true]);
+        // Two NaNs of different signs and payloads, and infinities of both signs: a NaN either way
+        let (n0, n1) = (f32::from_bits(0xffc0_5678) as f64, f32::from_bits(0x7fc0_1234) as f64);
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 11, [n0, n1, 1.0, 2.0], [true, true, true, true]);
+        set(&mut r0, &mut r1, &mut v0, &mut v1, 12, [f64::INFINITY, f64::NEG_INFINITY, f32::NAN as f64, 2.0], [true, true, true, true]);
         // Exact nodata collision at lane > 8 (tests AVX-512F second chunk & AVX2 tail)
         set(&mut r0, &mut r1, &mut v0, &mut v1, 15, [-9999.0, -9999.0, -9999.0, -9999.0], [true, true, true, true]);
         set(&mut r0, &mut r1, &mut v0, &mut v1, 19, [-10000.0, -9998.0, 0.0, 0.0], [true, true, false, false]);
@@ -1557,6 +1568,7 @@ mod tests {
         assert_eq!(got[1].to_bits(), rep.to_bits());
         assert_eq!(got[7].to_bits(), (-9999.0f64).to_bits());
         assert_eq!(got[8].to_bits(), 15.0f64.to_bits());
+        assert!(got[11].is_nan() && got[12].is_nan());
         assert_eq!(got[15].to_bits(), rep.to_bits());
         assert_eq!(got[19].to_bits(), rep.to_bits());
     }
