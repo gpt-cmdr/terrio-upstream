@@ -89,6 +89,7 @@ fn list_pages_api(api: Api, recursive: bool, max: Option<u32>, allow_partial: bo
                 let mut client = Client::new(&remote, HttpOptions::from_env());
                 client.missing_ok = true;
                 client.refused_ok = true;
+                client.use_learned_region();
                 client.query = format!("?{}", api.query_limited(token.as_deref(), recursive, max));
                 client.url = format!("{}{}", client.url, client.query);
                 let fetched = client.fetch_range_limited(None, Some(super::MAX_LISTING_PAGE_BYTES as usize))?;
@@ -201,6 +202,7 @@ pub(crate) fn list_html(url: &str) -> Result<Option<Vec<ObjectEntry>>> {
 pub(crate) fn stat(remote: &Remote) -> Result<Option<ObjectStat>> {
     let mut client = Client::new(remote, HttpOptions::from_env());
     client.missing_ok = true;
+    client.use_learned_region();
     let response = client.send_range(Some("bytes=0-0".to_string()))?;
     let status = response.status().as_u16();
     let header = |n: &str| response.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -569,6 +571,13 @@ fn write_request_with(
                 ),
                 Err(e) => eprintln!("terrio: {method} {} -> {e}", redact(&url)),
             }
+        }
+        // A request that failed once it may have been sent is counted, as the reads count theirs,
+        // with no bytes sent: how much of its body left is not known.
+        if let Err(e) = &result
+            && super::may_have_been_sent(e)
+        {
+            super::record_request(&counted, &name, 0, 0);
         }
         let response = match result {
             Ok(r) => r,
@@ -1370,6 +1379,23 @@ mod tests {
         let name = format!("/vsis3/{bucket}/{key}");
         let by_file = crate::http::fetch_stats_by_file().into_iter().find(|(n, _)| *n == name).map(|(_, s)| s);
         assert_eq!(by_file, expected, "per file");
+    }
+
+    #[test]
+    fn an_upload_whose_connection_closes_unanswered_is_counted() {
+        // The server reads the PUT and its body, then closes: the request counts, with nothing
+        // sent or received, as how much of a failed request's body left is not known.
+        let _serial = crate::http::stats_test_guard();
+        let (base, served) = crate::http::tests::serve_raw(b"");
+        let url = format!("{base}/w/a.bin");
+        crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "0")], || {
+            assert!(write_request("PUT", &Remote::Url(url.clone()), "", &[], Payload::Bytes(vec![7; 32]), Accept::Success).is_err());
+        });
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        let name = format!("/vsicurl/{url}");
+        let stats =
+            crate::http::fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes, s.sent_bytes));
+        assert_eq!(stats, Some((1, 0, 0)));
     }
 
     #[test]
