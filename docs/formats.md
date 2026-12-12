@@ -1171,7 +1171,8 @@ MultiPoint for several, MultiLineString, MultiPolygon, or GeometryCollection
 when kinds mix); without the model, layers have no declared geometry type
 (features in one layer may mix types) and no CRS. `ARC`
 segments, `XMLBLBOX`, one-dimensional coordinates and incremental transfers are
-errors. Model validation is not done.
+errors. Model validation is not done. To keep the references as GeoPackage
+relations, use [`terrio interlis-import`](cli.md#interlis-import).
 
 `terrio convert` and `open_layers` read a local file as a stream: one pass spools
 the objects of each class to a temporary file, from which each layer is read in
@@ -1667,7 +1668,11 @@ geometry-column options to distinguish it from coordinate-like attributes.
   bookkeeping in memory. GeoJSON, CSV and GML inputs are read twice, the first time to infer the
   fields, as GDAL does; CSV, Shapefile and GeoParquet outputs need the field widths, integer
   ranges and geometry types of all the features before the first is written, so the input is read
-  twice for them too (GeoParquet only with integer, date or date-time fields). FlatGeobuf outputs
+  twice for them too (GeoParquet only with integer, date or date-time fields). GeoPackage outputs
+  read the input once, their geometry type, Z, M and integer declarations gathered as the rows
+  are written (twice for a layer with neither a geometry type nor a CRS, and with
+  `preserve_declared_geometry_type`, which refuses a feature of another type before an existing
+  output is replaced). FlatGeobuf outputs
   read the input once: their features are spooled to a temporary file next to the output, with
   the types of the features seen so far (re-encoded if a later feature widens them), then written
   in the order of the spatial index. A streamed file is identical to the one written from the
