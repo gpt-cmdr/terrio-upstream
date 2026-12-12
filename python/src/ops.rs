@@ -552,7 +552,7 @@ fn convert(
     compress: Option<String>,
     tile_size: Option<u32>,
     bigtiff: bool,
-    srcwin: Option<(usize, usize, usize, usize)>,
+    srcwin: Option<&Bound<'_, PyAny>>,
     overview: Option<usize>,
     r#where: Option<String>,
     spat: Option<(f64, f64, f64, f64)>,
@@ -594,6 +594,7 @@ fn convert(
     if simplify.is_some() && segmentize.is_some() {
         return Err(invalid("simplify and segmentize cannot be combined"));
     }
+    let srcwin = srcwin.map(|w| crate::raster::parse_window(w, "srcwin")).transpose()?;
     // As ogr2ogr, values that are not positive leave the geometries unchanged.
     let geometry_op = GeometryOp::from_ogr2ogr(simplify, segmentize);
     let transform_options = TransformOptions::from_strict_options(&ct_opt.unwrap_or_default().into_iter().collect::<Vec<_>>()).py()?;
@@ -717,17 +718,15 @@ fn convert(
         }
         let ds = if srcwin.is_some() || overview.is_some() {
             let mut r = terrio::open_raster_lazy(src)?;
-            let window = match srcwin {
-                Some((x, y, w, h)) => Window::new(x, y, w, h),
-                None => {
-                    let (w, h) = match overview {
-                        Some(i) => r.overviews().get(i).copied().ok_or_else(|| {
-                            terrio::Error::InvalidArgument(format!("no overview {i}: the raster has {} overview(s)", r.overviews().len()))
-                        })?,
-                        None => (r.width(), r.height()),
-                    };
-                    Window::full(w, h)
-                }
+            let (lw, lh) = match overview {
+                Some(i) => r.overviews().get(i).copied().ok_or_else(|| {
+                    terrio::Error::InvalidArgument(format!("no overview {i}: the raster has {} overview(s)", r.overviews().len()))
+                })?,
+                None => (r.width(), r.height()),
+            };
+            let window = match srcwin.as_ref() {
+                Some(w) => w.resolve_window(lw, lh)?,
+                None => Window::full(lw, lh),
             };
             Dataset::Raster(r.read_window(window, &WindowOptions { bands: Vec::new(), overview })?)
         } else {
@@ -759,9 +758,13 @@ fn convert(
                         ..Default::default()
                     };
                     r = terrio::ops::warp::warp(&[&r], &o)?;
-                } else if srcwin.is_none() && overview.is_none() {
-                    // GDAL computes COG overviews in blocks of the source's (square) blocks.
-                    options.source_block_size = terrio::LazyRaster::open_tiff(src).ok().flatten().and_then(|t| t.block_size());
+                } else {
+                    // A source without a geotransform gives an output without one, as the CLI's.
+                    r.keep_unreferenced(&mut options, dst);
+                    if srcwin.is_none() && overview.is_none() {
+                        // GDAL computes COG overviews in blocks of the source's (square) blocks.
+                        options.source_block_size = terrio::LazyRaster::open_tiff(src).ok().flatten().and_then(|t| t.block_size());
+                    }
                 }
                 terrio::write_raster_dataset(&r, dst, &options)
             }
