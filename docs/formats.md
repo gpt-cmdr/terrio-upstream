@@ -760,8 +760,11 @@ options say how a written store is compressed and georeferenced and whether it h
 | Creation option | Values |
 |---|---|
 | `FORMAT` | `ZARR_V2` (default), `ZARR_V3` |
-| `COMPRESS` | `NONE` (default), `GZIP` or `ZSTD` (both versions), or `ZLIB` (alias `DEFLATE`) in v2 only; the compression given apart (`compress=`) wins |
-| `ZLIB_LEVEL`, `GZIP_LEVEL`, `ZSTD_LEVEL` | The level of `ZLIB` and `GZIP` (1 to 9, 6 by default) and `ZSTD` (1 to 22, 1 by default, where GDAL takes 13; above 4 without the `libzstd` feature, compressed at 4); the level given is written in the codec's metadata, as GDAL writes it; as in GDAL, a level out of range is refused whatever the compression, and the levels of other codecs are ignored |
+| `COMPRESS` | `NONE` (default), `GZIP`, `ZSTD` or `BLOSC` (both versions), or `ZLIB` (alias `DEFLATE`) and `LZ4` in v2 only, as GDAL's; the compression given apart (`compress=`) wins. `LZMA` is not written |
+| `ZLIB_LEVEL`, `GZIP_LEVEL`, `ZSTD_LEVEL` | The level of `ZLIB` and `GZIP` (1 to 9, 6 by default) and `ZSTD` (1 to 22, 1 by default, where GDAL takes 13; above 4 without the `libzstd` feature, compressed at 4); the level given is written in the codec's metadata, as GDAL writes it; a level out of range is refused whatever the compression (GDAL 3.13.3 fails only when it compresses with that codec), and the levels of other codecs are not used |
+| `BLOSC_CNAME`, `BLOSC_CLEVEL`, `BLOSC_SHUFFLE`, `BLOSC_BLOCKSIZE` | With `COMPRESS=BLOSC`, as GDAL's: the compressor (`lz4` by default, `lz4hc`, `blosclz`, `zlib`, `zstd`; not `snappy`), the level (1 to 9, 5 by default), the shuffle (`NONE`, `BYTE` by default, `BIT`, or 0, 1, 2) and the block size (0, by default: c-blosc's for the compressor and level). A bad value is refused before writing. The metadata is GDAL's, the shuffle of a v2 array as numcodecs' number (GDAL writes the option's text). The chunks decode as GDAL's, but their bytes are not the same: terrio's encoders are its own, and `lz4hc` is written as `lz4` (a valid stream, larger than the high-compression encoder's). `BLOSC_NUM_THREADS` is checked and unused: chunks are compressed in parallel by terrio's pool |
+| `LZ4_ACCELERATION` | With `COMPRESS=LZ4` (v2 only, as in GDAL): 1 or more, recorded in the metadata; terrio's encoder has one speed |
+| `BLOCKSIZE` | The chunk size along each dimension: `Y,X`, or `Band,Y,X` with several bands; another count, a single value included, is refused as GDAL 3.13.3 refuses it (terrio ignored `BLOCKSIZE` before); a 0 is the default of its dimension (the array's size, at most 256; a band: 1); applied to overviews too; a chunk over 1 GiB is refused |
 | `GEOREFERENCING_CONVENTION` | `GDAL` (default), `SPATIAL_PROJ` (GeoZarr, plus `_CRS` for GDAL 3.12), `CF` (rioxarray's `spatial_ref`) |
 | `OVERVIEW_LEVELS` | `2,4,8`..., or `AUTO` (halving until 256 pixels): `ovr_<N>x` groups and a `multiscales` layout, as GDAL lays out Zarr overviews |
 | `OVERVIEW_RESAMPLING` | `nearest` (default, sampled as `gdaladdo` samples), or any `terrio translate` method |
@@ -1025,6 +1028,25 @@ The [CityJSON 1.1](https://www.cityjson.org/specs/1.1.3/) and
 [2.0 specifications](https://www.cityjson.org/specs/2.0.2/) and their published JSON
 Schemas define conformance. GDAL 3.13.3 has no CityJSON driver.
 
+### Curved geometries
+
+Terrio represents the five ISO SQL/MM (GDAL RFC 49) circular-arc curve geometry types in its
+native vector model (`CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, and
+`MultiSurface`, with XY/XYZ/XYM/XYZM coordinates) and preserves exact circular-arc envelopes and
+control-point reprojection.
+
+- **Lossless curve I/O**: GeoPackage (ISO WKB with automatic `gpkg_geom_*` registration in
+  `gpkg_extensions` and exact arc R-tree envelopes), GML 3.2 / XPlanGML (`gml:Curve`,
+  `gml:CompositeCurve`, `gml:Arc`, `gml:ArcString`, `gml:Circle`, `gml:ArcByCenterPoint`,
+  `gml:CircleByCenterPoint`, `gml:Polygon`/`gml:Surface`/`gml:PolygonPatch` with `gml:Ring`,
+  `gml:MultiCurve`, `gml:MultiSurface`), GeoParquet WKB, ISO WKB / EWKB, ISO WKT / EWKT,
+  and INTERLIS 2.3 `ARC` segments (read).
+- **Linear-only formats** (GeoJSON, Shapefile, FlatGeobuf, KML, GPX, MapInfo, TopoJSON, MVT, etc.):
+  curves are approximated on write at GDAL's default 4° arc step. Use
+  `terrio set-geom-type --linear` or `--curve` (and `--geometry-type`) to convert explicitly.
+- **Explicitly refused**: CityGML/CityJSON writers refuse non-linear curves rather than
+  silently approximating city-model geometry.
+
 ### GML axis order
 
 The simple-feature GML reader normalizes authority-order identifiers (URNs and
@@ -1127,6 +1149,23 @@ layer's CRS: override it with `--s-srs` in the same conversion that reprojects w
 does not reproject). Without a schema,
 a number written with a leading zero (`0025`) is text, as in GDAL.
 
+### GML write options and geometry-level GML
+
+GML 3.2 output takes two layer creation options through `terrio convert --lco`, Python's `options`
+on `write_vector` / `Layer.write` / `Layer.to_bytes`, JavaScript's `creationOptions`, and Rust's
+`VectorWriteOptions::gml` (`terrio::GmlWriteOptions`):
+
+| Option | Values | Meaning |
+|---|---|---|
+| `SRSNAME_FORMAT` | `OGC_URN` (default), `OGC_URL`, `SHORT` | How `srsName` is formatted (`urn:ogc:def:crs:EPSG::25832`, `http://www.opengis.net/def/crs/EPSG/0/25832`, or `EPSG:25832`). `OGC_URN` and `OGC_URL` swap XY for north/east authority CRSs; `SHORT` keeps traditional GIS XY order. |
+| `COMPOUND_CURVE` | `COMPOSITE_CURVE` (default), `CURVE` | `COMPOSITE_CURVE` writes `CompoundCurve` geometries as `<gml:CompositeCurve>` of `<gml:curveMember>`s (and curved polygon rings as multiple `<gml:curveMember>`s), matching GDAL 3.13.3. `CURVE` writes a single `<gml:Curve>` with `<gml:segments>` (`<gml:LineStringSegment>` and `<gml:ArcString>`). |
+
+Single GML geometry elements can also be parsed and formatted directly without a layer wrapper:
+
+- **Rust**: `Geometry::from_gml(&str)`, `Geometry::from_gml_with_options(&str, &GmlGeometryReadOptions)`, and `Geometry::to_gml(&GmlGeometryOptions)` (with `gml_id`, `namespace_decl`, `crs`, `srs_name_format`, and `compound_curve`).
+- **Python**: `terrio.Geometry.from_gml(...)`, `terrio.Geometry.from_wkb(...)`, `terrio.Geometry.from_wkt(...)`, and `geom.to_gml(...)`, `geom.to_wkb()`, `geom.to_wkt()`.
+- **JavaScript / WebAssembly**: `Geometry.fromGml(...)`, `Geometry.fromWkb(...)`, `Geometry.fromWkt(...)`, and `geom.toGml(...)`, `geom.toWkb()`, `geom.toWkt()`.
+
 ### GML list properties
 
 GML properties are typed as GDAL's GML reader types them. A property the `.xsd` next to the file
@@ -1167,11 +1206,13 @@ Simple values are text; a reference is the identifier, or an object when it has 
 `BID`, an `ORDER_POS` or association attributes; structures, `BAG` and `LIST`
 are always a JSON array of `{"Model.Struct": {...}}`. The first geometry
 attribute of a class supplies the layer's geometry (Point for one `COORD`,
-MultiPoint for several, MultiLineString, MultiPolygon, or GeometryCollection
-when kinds mix); without the model, layers have no declared geometry type
-(features in one layer may mix types) and no CRS. `ARC`
-segments, `XMLBLBOX`, one-dimensional coordinates and incremental transfers are
-errors. Model validation is not done.
+MultiPoint for several, MultiLineString/MultiCurve, MultiPolygon/MultiSurface,
+or GeometryCollection when kinds mix); `ARC` segments (`C1`/`C2`, `A1`/`A2`,
+optional `C3`) are preserved as circular-arc curve geometries. Without the
+model, layers have no declared geometry type (features in one layer may mix
+types) and no CRS. Unknown line forms, `XMLBLBOX`, one-dimensional coordinates
+and incremental transfers are errors. Model validation is not done. To keep the
+references as GeoPackage relations, use [`terrio interlis-import`](cli.md#interlis-import).
 
 `terrio convert` and `open_layers` read a local file as a stream: one pass spools
 the objects of each class to a temporary file, from which each layer is read in
@@ -1667,7 +1708,11 @@ geometry-column options to distinguish it from coordinate-like attributes.
   bookkeeping in memory. GeoJSON, CSV and GML inputs are read twice, the first time to infer the
   fields, as GDAL does; CSV, Shapefile and GeoParquet outputs need the field widths, integer
   ranges and geometry types of all the features before the first is written, so the input is read
-  twice for them too (GeoParquet only with integer, date or date-time fields). FlatGeobuf outputs
+  twice for them too (GeoParquet only with integer, date or date-time fields). GeoPackage outputs
+  read the input once, their geometry type, Z, M and integer declarations gathered as the rows
+  are written (twice for a layer with neither a geometry type nor a CRS, and with
+  `preserve_declared_geometry_type`, which refuses a feature of another type before an existing
+  output is replaced). FlatGeobuf outputs
   read the input once: their features are spooled to a temporary file next to the output, with
   the types of the features seen so far (re-encoded if a later feature widens them), then written
   in the order of the spatial index. A streamed file is identical to the one written from the
@@ -1696,8 +1741,12 @@ geometry-column options to distinguish it from coordinate-like attributes.
   features. This is a subset of RFC 8142's permitted GeoJSON text types. An empty sequence
   remains valid and contains zero features.
 - **GeoParquet** is written as GeoParquet 1.1: the CRS as PROJJSON (none for EPSG:4326, which
-  the specification makes the default), a `geometry_bbox` covering column, and row groups of
-  65536 rows with statistics. Reading with a bounding box (`terrio convert --spat` on a Parquet
+  the specification makes the default), a `geometry_bbox` covering column (Float32 as GDAL
+  writes it, rounded outward so each box contains its geometry; a bounding-box read still
+  tests the geometry, so its rows are exact), and row groups of
+  65536 rows with statistics, Snappy-compressed; the `COMPRESSION` (`ZSTD` needs the `libzstd`
+  feature), `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` layer creation options change them, as
+  GDAL's do. Reading with a bounding box (`terrio convert --spat` on a Parquet
   input, or `VectorOpenOptions::spatial_filter`) skips the row groups and rows whose covering
   bounding box is outside it.
 - **MapInfo TAB** native tables (`.tab` with its `.dat`, `.map` and `.id`) are read with every

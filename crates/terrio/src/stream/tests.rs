@@ -1,6 +1,6 @@
 use super::*;
 use crate::ops::vector_filter::VectorTranslateOptions;
-use wbvector::{Coord, FieldDef, FieldType, FieldValue, Geometry};
+use crate::vector::{Coord, FieldDef, FieldType, FieldValue, Geometry};
 
 #[test]
 fn failed_shapefile_conversion_removes_only_normalized_components() {
@@ -69,7 +69,8 @@ fn range_source_stops_decoding_batches_at_its_limit() {
         let calls = Arc::new(AtomicUsize::new(0));
         let rows = sample(10).features.into_iter().map(|feature| vec![feature]).collect();
         let inner = CountedSource { batches: rows, calls: calls.clone() };
-        let mut source = RangedSource { inner: Box::new(inner), skip, remaining: Some(limit) };
+        let mut source =
+            RangedSource { inner: Box::new(inner), initial_skip: skip, initial_remaining: Some(limit), skip, remaining: Some(limit) };
         let mut actual = Vec::new();
         while let Some(batch) = source.next_batch().unwrap() {
             actual.extend(batch);
@@ -615,8 +616,40 @@ fn drop_geometry_rewrites_short_wide_and_multibyte_records_and_rejects_non_null_
 #[test]
 fn xtf_stream_non_resource_refusal_falls_back_to_gdal_and_resource_refusal_is_terminal() {
     let dir = tempfile::tempdir().unwrap();
-    let arc_xtf = dir.path().join("arc.xtf").to_string_lossy().into_owned();
+    let bad_xtf = dir.path().join("unsupported_seg.xtf").to_string_lossy().into_owned();
     let xtf = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3">"#,
+        r#"<HEADERSECTION VERSION="2.3" SENDER="t"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION>"#,
+        r#"<DATASECTION><M.T BID="b1"><M.T.A TID="1"><G><POLYLINE>"#,
+        r#"<COORD><C1>0</C1><C2>0</C2></COORD>"#,
+        r#"<CUSTOMSEG><C1>10</C1><C2>0</C2></CUSTOMSEG>"#,
+        r#"</POLYLINE></G></M.T.A></M.T></DATASECTION></TRANSFER>"#,
+    );
+    std::fs::write(&bad_xtf, xtf).unwrap();
+
+    // Native stream reader refuses unknown line segment forms with a non-resource error.
+    let err = crate::drivers::vector::interlis::open_stream(&bad_xtf).err().expect("native stream must refuse unknown segment");
+    assert!(!err.is_resource_refusal(), "expected non-resource refusal, got {err:?}");
+
+    // `gdal_fallback` retries non-resource refusals from `interlis::open_stream` ...
+    let mut retried = false;
+    let fallback: crate::Result<()> = crate::dataset::gdal_fallback(&bad_xtf, Err(err), |_| {
+        retried = true;
+        Ok(())
+    });
+    assert!(retried && fallback.is_ok(), "non-resource refusal should reach GDAL fallback");
+
+    // ... while `ResourceLimit` refusals (such as the 256 MiB object cap) remain terminal.
+    let limit_err = crate::Error::ResourceLimit("INTERLIS: an object exceeds 268435456 bytes".into());
+    let terminal: crate::Result<()> = crate::dataset::gdal_fallback(&bad_xtf, Err(limit_err), |_| {
+        panic!("resource refusal must not fall back to GDAL");
+    });
+    assert!(matches!(terminal, Err(crate::Error::ResourceLimit(_))));
+
+    // End-to-end: ARC transfers now read natively through `open_layers`, matching `open_vector`.
+    let arc_xtf = dir.path().join("arc.xtf").to_string_lossy().into_owned();
+    let arc_xml = concat!(
         r#"<?xml version="1.0" encoding="UTF-8"?>"#,
         r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3">"#,
         r#"<HEADERSECTION VERSION="2.3" SENDER="t"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION>"#,
@@ -625,39 +658,15 @@ fn xtf_stream_non_resource_refusal_falls_back_to_gdal_and_resource_refusal_is_te
         r#"<ARC><C1>10</C1><C2>0</C2><A1>5</A1><A2>5</A2></ARC>"#,
         r#"</POLYLINE></G></M.T.A></M.T></DATASECTION></TRANSFER>"#,
     );
-    std::fs::write(&arc_xtf, xtf).unwrap();
-
-    // Native stream reader refuses ARC segments with a non-resource error.
-    let err = crate::drivers::vector::interlis::open_stream(&arc_xtf).err().expect("native stream must refuse ARC");
-    assert!(!err.is_resource_refusal(), "expected non-resource refusal, got {err:?}");
-
-    // `gdal_fallback` retries non-resource refusals from `interlis::open_stream` ...
-    let mut retried = false;
-    let fallback: crate::Result<()> = crate::dataset::gdal_fallback(&arc_xtf, Err(err), |_| {
-        retried = true;
-        Ok(())
-    });
-    assert!(retried && fallback.is_ok(), "non-resource refusal should reach GDAL fallback");
-
-    // ... while `ResourceLimit` refusals (such as the 256 MiB object cap) remain terminal.
-    let limit_err = crate::Error::ResourceLimit("INTERLIS: an object exceeds 268435456 bytes".into());
-    let terminal: crate::Result<()> = crate::dataset::gdal_fallback(&arc_xtf, Err(limit_err), |_| {
-        panic!("resource refusal must not fall back to GDAL");
-    });
-    assert!(matches!(terminal, Err(crate::Error::ResourceLimit(_))));
-
-    // End-to-end: when GDAL's Interlis 2 driver is linked, `open_layers` reads the ARC transfer
-    // via GDAL fallback, matching `open_vector`.
-    if crate::gdal_backend::has_driver("Interlis 2") {
-        let whole = crate::open_vector(&arc_xtf, &Default::default()).unwrap();
-        let mut readers = open_layers(&arc_xtf, &Default::default(), 16).unwrap();
-        assert_eq!(readers.len(), whole.layers.len());
-        let mut streamed_count = 0;
-        while let Some(chunk) = readers[0].read_chunk(16).unwrap() {
-            streamed_count += chunk.features.len();
-        }
-        assert_eq!(streamed_count, whole.layers[0].features.len());
+    std::fs::write(&arc_xtf, arc_xml).unwrap();
+    let whole = crate::open_vector(&arc_xtf, &Default::default()).unwrap();
+    let mut readers = open_layers(&arc_xtf, &Default::default(), 16).unwrap();
+    assert_eq!(readers.len(), whole.layers.len());
+    let mut streamed_count = 0;
+    while let Some(chunk) = readers[0].read_chunk(16).unwrap() {
+        streamed_count += chunk.features.len();
     }
+    assert_eq!(streamed_count, whole.layers[0].features.len());
 }
 
 /// OpenStreetMap PBF files convert as streams like whole conversions (with `TERRIO_TEST_DATA`).
@@ -954,7 +963,7 @@ fn geopackage_streams_register_optional_measures_across_chunks() {
         Feature {
             fid: 1,
             attributes: vec![],
-            geometry: Some(Geometry::Point(wbvector::Coord { m: Some(3.), ..wbvector::Coord::xy(1., 2.) })),
+            geometry: Some(Geometry::Point(crate::vector::Coord { m: Some(3.), ..crate::vector::Coord::xy(1., 2.) })),
         },
         Feature { fid: 2, attributes: vec![], geometry: Some(Geometry::point(4., 5.)) },
     ];
@@ -991,11 +1000,11 @@ fn geopackage_streams_register_optional_heights_across_chunks() {
         Feature {
             fid: 1,
             attributes: vec![],
-            geometry: Some(Geometry::Point(wbvector::Coord { z: Some(3.), ..wbvector::Coord::xy(1., 2.) })),
+            geometry: Some(Geometry::Point(crate::vector::Coord { z: Some(3.), ..crate::vector::Coord::xy(1., 2.) })),
         },
         Feature { fid: 2, attributes: vec![], geometry: Some(Geometry::point(4., 5.)) },
     ];
-    layer.geom_type = Some(wbvector::GeometryType::Point);
+    layer.geom_type = Some(crate::vector::GeometryType::Point);
     let check = |path: &str| {
         let db = crate::drivers::sqlite::Db::new(std::fs::read(path).unwrap()).unwrap();
         let table = db.table("gpkg_geometry_columns").unwrap();
@@ -1021,6 +1030,109 @@ fn geopackage_streams_register_optional_heights_across_chunks() {
     check(&multi);
 }
 
+/// A layer whose spatiality is known (a geometry type or a CRS) streams to a GeoPackage without a
+/// profile, its declarations gathered as it is written: the same tables, declarations and
+/// features as with the profile given, which a second read of the input gave.
+#[test]
+fn geopackage_streams_without_a_profile_declare_as_with_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mixed = Layer::new("mixed").with_epsg(4326);
+    mixed.add_field(FieldDef::new("n", FieldType::Integer));
+    for k in 0..23u64 {
+        let geometry = match k % 3 {
+            0 => Some(Geometry::Point(crate::vector::Coord { m: Some(3.), ..crate::vector::Coord::xy(k as f64, 2.) })),
+            1 => Some(Geometry::LineString(vec![crate::vector::Coord::xy(0., 0.), crate::vector::Coord::xy(1., k as f64)])),
+            _ => None,
+        };
+        mixed.push(Feature { fid: k, geometry, attributes: vec![FieldValue::Integer(k as i64)] });
+    }
+    let mut no_geometry = Layer::new("declared");
+    no_geometry.geom_type = Some(crate::vector::GeometryType::Polygon);
+    no_geometry.add_field(FieldDef::new("n", FieldType::Integer));
+    for k in 0..4 {
+        no_geometry.push(Feature { fid: k, geometry: None, attributes: vec![FieldValue::Integer(1 << 40)] });
+    }
+    let mut late_z = Layer::new("late_z").with_epsg(4326);
+    for k in 0..12u64 {
+        let z = (k >= 10).then_some(k as f64);
+        late_z.push(Feature {
+            fid: k,
+            geometry: Some(Geometry::Point(crate::vector::Coord { z, ..crate::vector::Coord::xy(k as f64, 1.) })),
+            attributes: vec![],
+        });
+    }
+    let mut no_geometries = Layer::new("no_geometries").with_epsg(3857);
+    no_geometries.push(Feature { fid: 1, geometry: None, attributes: vec![] });
+    for layer in [sample(53), polygons(41), mixed, no_geometry, late_z, no_geometries] {
+        assert!(!needs_profile(VectorDriver::GPKG, &layer), "{}", layer.name);
+        let write = |name: &str, profile: Option<&LayerProfile>| {
+            let path = dir.path().join(format!("{name}-{}.gpkg", layer.name)).to_string_lossy().into_owned();
+            let mut w = FeatureWriter::create(&path, &layer, profile, &Default::default()).unwrap();
+            for c in layer.features.chunks(5) {
+                let mut chunk = schema_of(&layer);
+                chunk.features = c.to_vec();
+                w.write(&chunk).unwrap();
+            }
+            w.finish().unwrap();
+            path
+        };
+        let (given, gathered) = (write("given", Some(&LayerProfile::of(&layer))), write("gathered", None));
+        assert_eq!(std::fs::metadata(&given).unwrap().len(), std::fs::metadata(&gathered).unwrap().len(), "{}", layer.name);
+        let [a, b] = [&given, &gathered].map(|p| crate::drivers::sqlite::Db::new(std::fs::read(p).unwrap()).unwrap());
+        assert_eq!(a.table_sql(&layer.name), b.table_sql(&layer.name), "{}", layer.name);
+        for name in ["gpkg_geometry_columns", "gpkg_ogr_contents", "gpkg_contents", "gpkg_spatial_ref_sys", "gpkg_extensions"] {
+            let (mut x, mut y) = (a.table(name).unwrap(), b.table(name).unwrap());
+            if let Some(c) = x.column("last_change") {
+                x.rows.iter_mut().chain(y.rows.iter_mut()).for_each(|r| r[c] = crate::drivers::sqlite::Value::Null);
+            }
+            assert_eq!(x.rows, y.rows, "{} {name}", layer.name);
+        }
+        let [x, y] = [&given, &gathered].map(|p| crate::open_vector(p, &Default::default()).unwrap().layers.remove(0));
+        same_content(&x, &y);
+    }
+}
+
+/// A GeoPackage that preserves its declared geometry type is profiled before it is created (as
+/// `convert` does), so that a feature of another type leaves an existing output as it was:
+/// refused by the streamed writer when it is created with the profile, and by the whole-layer
+/// writer it falls back to without one.
+#[test]
+fn geopackage_writes_preserving_declared_types_keep_an_existing_output_on_a_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kept.gpkg").to_string_lossy().into_owned();
+    std::fs::write(&path, b"existing").unwrap();
+    let mut layer = polygons(3);
+    layer.geom_type = Some(crate::vector::GeometryType::Point);
+    let options = VectorWriteOptions { preserve_declared_geometry_type: true, ..Default::default() };
+    assert!(profile_first(VectorDriver::GPKG, &layer, &options));
+    let profile = LayerProfile::of(&layer);
+    assert!(FeatureWriter::create(&path, &layer, Some(&profile), &options).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    let written = FeatureWriter::create(&path, &layer, None, &options).and_then(|mut w| {
+        w.write(&layer)?;
+        w.finish()
+    });
+    assert!(written.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+}
+
+/// A field renamed in a GeoPackage written without a profile is reported once.
+#[test]
+fn geopackage_streams_without_a_profile_report_a_renamed_field_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("renamed.gpkg").to_string_lossy().into_owned();
+    let mut layer = Layer::new("renamed").with_epsg(4326);
+    layer.add_field(FieldDef::new("a", FieldType::Text));
+    layer.add_field(FieldDef::new("A", FieldType::Text));
+    layer.push(Feature { fid: 1, geometry: Some(Geometry::point(1., 2.)), attributes: vec![FieldValue::Null, FieldValue::Null] });
+    let _ = crate::warnings::take();
+    let mut w = FeatureWriter::create(&path, &layer, None, &Default::default()).unwrap();
+    w.write(&layer).unwrap();
+    w.finish().unwrap();
+    let warnings = crate::warnings::take();
+    assert_eq!(warnings.iter().filter(|w| w.contains("is written as 'A_1'")).count(), 1, "{warnings:?}");
+}
+
 #[test]
 fn geopackage_streams_register_z_found_after_the_first_coordinate() {
     let dir = tempfile::tempdir().unwrap();
@@ -1030,8 +1142,8 @@ fn geopackage_streams_register_z_found_after_the_first_coordinate() {
         fid: 1,
         attributes: vec![],
         geometry: Some(Geometry::LineString(vec![
-            wbvector::Coord::xy(0., 0.),
-            wbvector::Coord { z: Some(12.), ..wbvector::Coord::xy(1., 1.) },
+            crate::vector::Coord::xy(0., 0.),
+            crate::vector::Coord { z: Some(12.), ..crate::vector::Coord::xy(1., 1.) },
         ])),
     });
     let mut writer = FeatureWriter::create(&path, &layer, Some(&LayerProfile::of(&layer)), &Default::default()).unwrap();
@@ -1057,7 +1169,7 @@ fn geopackage_streams_preserve_measures_and_register_them() {
         .unwrap();
     }
     for preserve in [false, true] {
-        layer.geom_type = if preserve { None } else { Some(wbvector::GeometryType::Polygon) };
+        layer.geom_type = if preserve { None } else { Some(crate::vector::GeometryType::Polygon) };
         let check = |path: &str| {
             let back = crate::open_vector(path, &Default::default()).unwrap();
             same_content(&layer, &back.layers[0]);
@@ -1106,7 +1218,7 @@ fn geojson_streams_take_gdals_default_crs() {
 fn geopackage_streams_reject_incompatible_preserved_types() {
     let directory = tempfile::tempdir().unwrap();
     let mut layer = polygons(1);
-    layer.geom_type = Some(wbvector::GeometryType::Point);
+    layer.geom_type = Some(crate::vector::GeometryType::Point);
     let options = VectorWriteOptions { preserve_declared_geometry_type: true, ..Default::default() };
     let single = directory.path().join("bad.gpkg").to_string_lossy().into_owned();
     assert!(FeatureWriter::create(&single, &layer, Some(&LayerProfile::of(&layer)), &options).is_err());
@@ -1346,23 +1458,55 @@ fn remote_flatgeobuf_converts_as_a_stream_without_its_index() {
         ..Default::default()
     };
     assert!(!can_convert_stream(&format!("{base}/cut.fgb"), dir.path().join("f.geojsonl").to_str().unwrap(), &filtered));
-    // `--spat` (the translator's filter, as the CLI and Python set it for FlatGeobuf) filters the
-    // streamed copy: the same requests, and the local file's filtered output.
+    // `--spat` (the translator's filter, as the CLI and Python set it for FlatGeobuf) on a file with
+    // an index reads the index nodes on the way and the features found, not the file: the local
+    // file's filtered output, from fewer bytes than the file and none of its data section at once.
+    let fetched = |ranges: &[Option<String>], len: usize| -> usize {
+        ranges
+            .iter()
+            .map(|r| {
+                let (a, b) = r.as_deref().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                b.parse::<usize>().unwrap().min(len - 1) + 1 - a.parse::<usize>().unwrap()
+            })
+            .sum()
+    };
     let spat = ConvertOptions {
         translate: VectorTranslateOptions { spatial_filter: Some((-100.0, -20.0, -90.0, 50.0)), ..Default::default() },
         ..Default::default()
     };
     let url = format!("{base}/spat/cut.fgb");
-    let (want, got) = (dir.path().join("spat-local.geojsonl"), dir.path().join("spat-url.geojsonl"));
-    assert!(can_convert_stream(&url, got.to_str().unwrap(), &spat));
-    convert(&local, want.to_str().unwrap(), &spat).unwrap();
-    convert(&url, got.to_str().unwrap(), &spat).unwrap();
-    let (want, got) = (std::fs::read(want).unwrap(), std::fs::read(got).unwrap());
-    assert_eq!(want, got);
-    let kept = want.iter().filter(|&&b| b == b'\n').count();
-    assert!(kept > 0 && kept < 4000, "the filter kept {kept} features");
-    let ranges = std::mem::take(&mut *seen.lock().unwrap());
-    assert_eq!(ranges, [Some("bytes=0-16383".to_string()), Some(format!("bytes={data_start}-{}", bytes.len() - 1))]);
+    for ext in ["geojsonl", "fgb"] {
+        let (want, got) = (dir.path().join(format!("spat-local.{ext}")), dir.path().join(format!("spat-url.{ext}")));
+        assert!(can_convert_stream(&url, got.to_str().unwrap(), &spat));
+        convert(&local, want.to_str().unwrap(), &spat).unwrap();
+        convert(&url, got.to_str().unwrap(), &spat).unwrap();
+        let (want, got) = (std::fs::read(want).unwrap(), std::fs::read(got).unwrap());
+        assert_eq!(want, got, "{ext}");
+        if ext == "geojsonl" {
+            let kept = want.iter().filter(|&&b| b == b'\n').count();
+            assert!(kept > 0 && kept < 4000, "the filter kept {kept} features");
+        }
+        let ranges = std::mem::take(&mut *seen.lock().unwrap());
+        let read = fetched(&ranges, bytes.len());
+        assert!(read * 4 < bytes.len() * 3, "{ext}: a filtered conversion fetched {read} of {} bytes", bytes.len());
+        assert!(ranges.len() <= 12, "{ext}: {} requests", ranges.len());
+        assert!(!ranges.contains(&Some(format!("bytes={data_start}-{}", bytes.len() - 1))), "{ext}: the data section was copied");
+    }
+    // Without an index the filter is applied to the streamed copy, as to a conversion that is not
+    // filtered: the file in full, and the local file's filtered output.
+    let plain = dir.path().join("plain.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(4000);
+    layer.features.last_mut().unwrap().geometry = None;
+    crate::write_vector(&[layer], &plain, &Default::default()).unwrap();
+    let plain_bytes = std::fs::read(&plain).unwrap();
+    assert_eq!(fgb::parse_header(&plain_bytes).unwrap().1.index_size, 0);
+    let (plain_base, plain_seen) = crate::http::test_server(plain_bytes.clone());
+    let (want, got) = (dir.path().join("plain-local.geojsonl"), dir.path().join("plain-url.geojsonl"));
+    convert(&plain, want.to_str().unwrap(), &spat).unwrap();
+    convert(&format!("{plain_base}/plain.fgb"), got.to_str().unwrap(), &spat).unwrap();
+    assert_eq!(std::fs::read(want).unwrap(), std::fs::read(got).unwrap());
+    let ranges = std::mem::take(&mut *plain_seen.lock().unwrap());
+    assert!(ranges.len() <= 4 && fetched(&ranges, plain_bytes.len()) <= plain_bytes.len() + 16_384, "{ranges:?}");
     // A file the allowed drivers refuse is not downloaded.
     crate::config::push_scope(std::collections::HashMap::from([("TERRIO_ALLOWED_DRIVERS".to_string(), Some("GTiff".to_string()))]));
     let refused = convert(&format!("{base}/refused/cut.fgb"), dir.path().join("refused.geojsonl").to_str().unwrap(), &Default::default());
@@ -1370,6 +1514,315 @@ fn remote_flatgeobuf_converts_as_a_stream_without_its_index() {
     let err = refused.unwrap_err().to_string();
     assert!(err.to_lowercase().contains("flatgeobuf driver is not allowed"), "{err}");
     assert!(seen.lock().unwrap().is_empty(), "the refused file was requested");
+    // Nor is it when the conversion is filtered, which would read its index: a file named for no
+    // driver costs the requests of its unfiltered conversion (the bytes that show it is
+    // FlatGeobuf), and a `.fgb` URL none.
+    for (name, options, requests) in
+        [("refused-spat/cut.fgb", &spat, 0), ("refused-spat/key", &spat, 1), ("refused-plain/key", &Default::default(), 1)]
+    {
+        crate::config::push_scope(std::collections::HashMap::from([("TERRIO_ALLOWED_DRIVERS".to_string(), Some("GTiff".to_string()))]));
+        let refused = convert(&format!("{base}/{name}"), dir.path().join("refused-spat.geojsonl").to_str().unwrap(), options);
+        crate::config::pop_scope();
+        let err = refused.unwrap_err().to_string();
+        assert!(err.to_lowercase().contains("flatgeobuf driver is not allowed"), "{name}: {err}");
+        let seen_now = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(seen_now.len(), requests, "{name}: {seen_now:?}");
+    }
+}
+
+/// A filter over a dense cluster of a file whose extent is large selects a small share of its area
+/// and most of its features: the index route is taken only when the features found, by their sizes
+/// in the file, fit the limit (lowered here); otherwise the streamed copy is read. The output is the
+/// local file's either way.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn remote_flatgeobuf_convert_reads_a_dense_cluster_from_the_copy_over_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("dense.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(12_000);
+    layer.features.retain(|f| f.geometry.is_some());
+    let n = layer.features.len();
+    for (k, f) in layer.features.iter_mut().enumerate() {
+        f.geometry = Some(if k + 1 == n { Geometry::point(1.0e6, 1.0e6) } else { Geometry::point(k as f64 * 1e-4, 40.0) });
+    }
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    let data_start = fgb::header_len(&bytes).unwrap() as u64 + header.index_size;
+    let (base, seen) = crate::http::test_server(bytes.clone());
+    let options = ConvertOptions {
+        translate: VectorTranslateOptions { spatial_filter: Some((-1.0, 39.0, 2.0, 41.0)), ..Default::default() },
+        ..Default::default()
+    };
+    let want = dir.path().join("dense-local.geojsonl");
+    convert(&local, want.to_str().unwrap(), &options).unwrap();
+    let want = std::fs::read(want).unwrap();
+    assert!(want.iter().filter(|&&b| b == b'\n').count() > 1000);
+    let copy = Some(format!("bytes={data_start}-{}", bytes.len() - 1));
+    for (limit, copied) in [(None, false), (Some(20_000), true)] {
+        crate::drivers::vector::flatgeobuf::INDEX_READ_LIMIT.set(limit);
+        let got = dir.path().join(format!("dense-url-{copied}.geojsonl"));
+        let url = format!("{base}/{copied}/dense.fgb");
+        let done = convert(&url, got.to_str().unwrap(), &options);
+        crate::drivers::vector::flatgeobuf::INDEX_READ_LIMIT.set(None);
+        done.unwrap();
+        assert_eq!(want, std::fs::read(got).unwrap(), "{copied}");
+        let ranges = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(ranges.contains(&copy), copied, "{limit:?}: {ranges:?}");
+        // Over the limit the search stops before it has read the cluster's leaf nodes, so what it
+        // holds does not grow with the cluster; under it, the leaf nodes are read whole.
+        let index_bytes: u64 = ranges
+            .iter()
+            .flatten()
+            .filter(|r| Some(*r) != copy.as_ref())
+            .filter_map(|r| {
+                let (from, to) = r.strip_prefix("bytes=")?.split_once('-')?;
+                Some(to.parse::<u64>().ok()? + 1 - from.parse::<u64>().ok()?)
+            })
+            .sum();
+        assert_eq!(index_bytes >= header.features_count * 40, !copied, "{limit:?}: {index_bytes} bytes requested besides the copy");
+    }
+}
+
+/// A reader's spatial filter and a wider translator's filter on a remote FlatGeobuf both apply, as
+/// they do to the local file: the narrower one decides.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn remote_flatgeobuf_convert_applies_the_readers_filter_inside_the_translators() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(4000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let (base, _) = crate::http::test_server(std::fs::read(&local).unwrap());
+    let options = ConvertOptions {
+        open: VectorOpenOptions { spatial_filter: Some((-100.0, -20.0, -95.0, 50.0)), ..Default::default() },
+        translate: VectorTranslateOptions { spatial_filter: Some((-100.0, -20.0, -50.0, 50.0)), ..Default::default() },
+        ..Default::default()
+    };
+    let (want, got) = (dir.path().join("both-local.geojsonl"), dir.path().join("both-url.geojsonl"));
+    convert(&local, want.to_str().unwrap(), &options).unwrap();
+    convert(&format!("{base}/cut.fgb"), got.to_str().unwrap(), &options).unwrap();
+    let (want, got) = (std::fs::read(want).unwrap(), std::fs::read(got).unwrap());
+    assert!(!want.is_empty());
+    assert_eq!(want, got);
+}
+
+/// A FlatGeobuf whose header names its layer `layer` (the placeholder its file's stem replaces) is
+/// selected by that name or by the stem, read as a stream from a URL as from a local file, as
+/// `open_vector` selects it.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn a_placeholder_layer_name_selects_a_streamed_flatgeobuf() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(10);
+    layer.name = "layer".into();
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let (base, _) = crate::http::test_server(std::fs::read(&local).unwrap());
+    for path in [local.clone(), format!("{base}/cut.fgb")] {
+        for name in ["layer", "cut"] {
+            let options = VectorOpenOptions { layers: vec![name.into()], ..Default::default() };
+            let eager = crate::open_vector(&path, &options).unwrap();
+            let streamed = open_layers(&path, &options, 100).unwrap_or_else(|e| panic!("{path} {name}: {e}"));
+            assert_eq!(streamed[0].layer().name, eager.layers[0].name, "{path} {name}");
+        }
+    }
+}
+
+/// A feature service's URL whose path ends in `.fgb` (OGC API - Features, WFS, an ArcGIS query) is
+/// left to its service driver, not copied as a FlatGeobuf file.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn feature_service_urls_named_fgb_are_not_copied() {
+    let open = VectorOpenOptions::default();
+    assert!(remote_flatgeobuf("https://example.invalid/data/cut.fgb", &open));
+    for url in [
+        "OAPIF:https://example.invalid/collections/cut.fgb",
+        "WFS:https://example.invalid/wfs/cut.fgb",
+        "https://example.invalid/wfs/cut.fgb?service=WFS&request=GetCapabilities",
+        "https://example.invalid/wfs/cut.fgb?request=GetFeature&typeName=cut",
+        "https://example.invalid/FeatureServer/0/cut.fgb?f=json",
+        "https://example.invalid/FeatureServer/0/cut.fgb?resultRecordCount=10",
+    ] {
+        assert!(!remote_flatgeobuf(url, &open), "{url}");
+    }
+}
+
+/// A remote FlatGeobuf opened as a stream without a spatial filter is read from one local copy of
+/// its header and features, never its spatial index, and gives the local file's features, layer
+/// name and skip/max. With a spatial filter it keeps the route that reads the index nodes and the
+/// features found. A file the allowed drivers refuse is not requested.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn remote_flatgeobuf_opens_as_a_stream_without_its_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(4000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    let data_start = fgb::header_len(&bytes).unwrap() as u64 + header.index_size;
+    assert!(header.index_size > 0 && data_start > 16_384, "an index past the first request: {data_start}");
+    let (base, seen) = crate::http::test_server(bytes.clone());
+    let read = |path: &str, options: &VectorOpenOptions| {
+        let readers = open_layers(path, options, 100).unwrap();
+        assert_eq!(readers.len(), 1);
+        readers.into_iter().next().unwrap().read_all().unwrap()
+    };
+    let ranged = VectorOpenOptions { skip_features: 10, max_features: Some(500), ..Default::default() };
+    for (k, options) in [VectorOpenOptions::default(), ranged].iter().enumerate() {
+        let want = read(&local, options);
+        let got = read(&format!("{base}/{k}/cut.fgb?token=a%2Fb"), options);
+        assert_eq!((got.name.as_str(), got.features.len()), (want.name.as_str(), want.features.len()), "{k}");
+        same_content(&got, &want);
+        let ranges = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(ranges, [Some("bytes=0-16383".to_string()), Some(format!("bytes={data_start}-{}", bytes.len() - 1))], "{k}");
+    }
+    // A spatial filter reads the index by range: no request for the whole data section.
+    let filtered = VectorOpenOptions { spatial_filter: Some((-100.0, -20.0, -90.0, 50.0)), ..Default::default() };
+    let want = read(&local, &filtered);
+    let got = read(&format!("{base}/f/cut.fgb"), &filtered);
+    same_content(&got, &want);
+    assert!(!want.features.is_empty() && want.features.len() < 4000, "the filter kept {}", want.features.len());
+    let ranges = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(!ranges.contains(&Some(format!("bytes={data_start}-{}", bytes.len() - 1))), "{ranges:?}");
+    // A file the allowed drivers refuse is not downloaded.
+    crate::config::push_scope(std::collections::HashMap::from([("TERRIO_ALLOWED_DRIVERS".to_string(), Some("GTiff".to_string()))]));
+    let refused = open_layers(&format!("{base}/refused/cut.fgb"), &Default::default(), 100).map(|_| ());
+    crate::config::pop_scope();
+    let err = refused.unwrap_err().to_string();
+    assert!(err.to_lowercase().contains("flatgeobuf driver is not allowed"), "{err}");
+    assert!(seen.lock().unwrap().is_empty(), "the refused file was requested");
+}
+
+/// A remote FlatGeobuf at a URL named for no driver (an object key, or a signed URL without an
+/// extension) is read as one named `.fgb` is: the same features, as a stream and as a conversion,
+/// from the same requests, and by its index with a spatial filter. A file named for no driver that
+/// is not FlatGeobuf is left to the readers that judged it before, and a refused driver is not
+/// downloaded.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn remote_flatgeobuf_without_an_extension_reads_as_one_named_fgb() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(4000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (base, seen) = crate::http::test_server(bytes.clone());
+    let read = |path: &str, options: &VectorOpenOptions| {
+        let readers = open_layers(path, options, 100).unwrap();
+        assert_eq!(readers.len(), 1);
+        readers.into_iter().next().unwrap().read_all().unwrap()
+    };
+    let filtered = VectorOpenOptions { spatial_filter: Some((-100.0, -20.0, -90.0, 50.0)), ..Default::default() };
+    for (k, options) in [VectorOpenOptions::default(), filtered.clone()].iter().enumerate() {
+        let named = read(&format!("{base}/{k}/cut.fgb?token=a"), options);
+        let named_ranges = std::mem::take(&mut *seen.lock().unwrap());
+        for url in [format!("{base}/{k}/cut"), format!("{base}/{k}/cut?token=a"), format!("{base}/{k}/key.v2")] {
+            let got = read(&url, options);
+            assert_eq!(got.features.len(), named.features.len(), "{url}");
+            same_content(&got, &named);
+            let ranges = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(ranges, named_ranges, "{url}");
+        }
+    }
+    // Opened whole, and converted as a stream, as a file named `.fgb` is.
+    let want = crate::open_vector(&local, &Default::default()).unwrap();
+    for url in [format!("{base}/whole/cut"), format!("{base}/whole/cut?token=a")] {
+        let got = crate::open_vector(&url, &Default::default()).unwrap();
+        assert_eq!(got.layers[0].features.len(), want.layers[0].features.len(), "{url}");
+        same_content(&got.layers[0], &want.layers[0]);
+        let (expected, converted) = (dir.path().join("want.geojsonl"), dir.path().join("got.geojsonl"));
+        assert!(can_convert_stream(&url, converted.to_str().unwrap(), &Default::default()), "{url}");
+        convert(&local, expected.to_str().unwrap(), &Default::default()).unwrap();
+        convert(&url, converted.to_str().unwrap(), &Default::default()).unwrap();
+        assert_eq!(std::fs::read(expected).unwrap(), std::fs::read(converted).unwrap(), "{url}");
+    }
+    // Appending `.fgb` to `/key.v2` preserves the original `key` source-stem alias for layer selection.
+    let by_stem = VectorOpenOptions { layers: vec!["key".into()], ..Default::default() };
+    let stem_url = format!("{base}/stem/key.v2");
+    assert_eq!(crate::open_vector(&stem_url, &by_stem).unwrap().layers[0].features.len(), want.layers[0].features.len());
+    assert_eq!(read(&stem_url, &by_stem).features.len(), want.layers[0].features.len());
+    let stem_out = dir.path().join("stem.geojsonl");
+    let stem_convert = ConvertOptions { open: by_stem, ..Default::default() };
+    convert(&stem_url, stem_out.to_str().unwrap(), &stem_convert).unwrap();
+    assert!(!std::fs::read(&stem_out).unwrap().is_empty());
+
+    // An unindexed unnamed remote FlatGeobuf still supports bbox reads via open_vector and open_layers.
+    let unindexed_local = dir.path().join("unindexed.fgb").to_string_lossy().into_owned();
+    let mut unindexed_layer = sample(200);
+    unindexed_layer.features.last_mut().unwrap().geometry = None;
+    crate::write_vector(&[unindexed_layer], &unindexed_local, &Default::default()).unwrap();
+    let unindexed_bytes = std::fs::read(&unindexed_local).unwrap();
+    assert_eq!(fgb::parse_header(&unindexed_bytes).unwrap().1.index_size, 0);
+    let (unindexed_base, _) = crate::http::test_server(unindexed_bytes);
+    let unindexed_want = crate::open_vector(&unindexed_local, &filtered).unwrap().layers.remove(0);
+    let unindexed_url = format!("{unindexed_base}/no-ext");
+    same_content(&crate::open_vector(&unindexed_url, &filtered).unwrap().layers[0], &unindexed_want);
+    same_content(&read(&unindexed_url, &filtered), &unindexed_want);
+
+    seen.lock().unwrap().clear();
+    // A file that is not FlatGeobuf keeps the route its name gave it.
+    let (other, _) = crate::http::test_server(b"not a vector format".to_vec());
+    assert!(!remote_flatgeobuf(&format!("{other}/cut"), &Default::default()));
+    // A file the allowed drivers refuse is requested for its first bytes only.
+    crate::config::push_scope(std::collections::HashMap::from([("TERRIO_ALLOWED_DRIVERS".to_string(), Some("GTiff".to_string()))]));
+    let refused = open_layers(&format!("{base}/refused/cut"), &Default::default(), 100).map(|_| ());
+    crate::config::pop_scope();
+    let err = refused.unwrap_err().to_string();
+    assert!(err.to_lowercase().contains("flatgeobuf driver is not allowed"), "{err}");
+    let ranges = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(ranges.len() <= 1 && ranges.iter().all(|r| r.as_deref() == Some("bytes=0-16383")), "{ranges:?}");
+}
+
+/// A remote FlatGeobuf whose Arrow schema depends on the values (a date field, or GeoArrow
+/// geometries) is downloaded once for the pass that chooses the schema and the stream, as the
+/// requests of a plain one: its header, then its features, never its index; the batches are those
+/// of the local file. A reader reopened for a profile reads the same copy.
+#[cfg(all(remote, feature = "flatgeobuf", feature = "parquet"))]
+#[test]
+fn remote_flatgeobuf_arrow_stream_with_a_profile_downloads_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(4000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    let data_start = fgb::header_len(&bytes).unwrap() as u64 + header.index_size;
+    assert!(header.index_size > 0 && data_start > 16_384, "an index past the first request: {data_start}");
+    let (base, seen) = crate::http::test_server(bytes.clone());
+    let once = [Some("bytes=0-16383".to_string()), Some(format!("bytes={data_start}-{}", bytes.len() - 1))];
+    for (k, encoding) in [crate::arrow::GeometryEncoding::Wkb, crate::arrow::GeometryEncoding::GeoArrow].into_iter().enumerate() {
+        let options = crate::arrow::ArrowWriteOptions { geometry_encoding: encoding, batch_size: 500, ..Default::default() };
+        assert!(crate::arrow::ArrowEncoder::needs_profile(&sample(1), &options));
+        let want = ArrowStream::open(&local, None, &Default::default(), &options).unwrap();
+        let got = ArrowStream::open(&format!("{base}/{k}/cut.fgb"), None, &Default::default(), &options).unwrap();
+        assert_eq!(got.schema(), want.schema(), "{k}");
+        let (want, got): (Vec<_>, Vec<_>) = (want.map(|b| b.unwrap()).collect(), got.map(|b| b.unwrap()).collect());
+        assert_eq!(got, want, "{k}");
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), once, "{k}");
+    }
+    // A reader reopened reads the copy again, from its first feature, without another request.
+    let first = open_layers(&format!("{base}/r/cut.fgb"), &Default::default(), 100).unwrap().remove(0);
+    let again = first.reopen().expect("a FlatGeobuf reader reopens").unwrap();
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), once);
+    same_content(&again.read_all().unwrap(), &first.read_all().unwrap());
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Reopening a ranged reader even after consuming it still yields the original range without re-fetching.
+    let ranged_opts = VectorOpenOptions { skip_features: 5, max_features: Some(20), ..Default::default() };
+    let mut ranged = open_layers(&format!("{base}/range/cut.fgb"), &ranged_opts, 10).unwrap().remove(0);
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), once);
+    let first_pass = ranged.read_chunk(10).unwrap().unwrap();
+    assert_eq!(first_pass.features.len(), 10);
+    let reopened = ranged.reopen().expect("a ranged FlatGeobuf reader reopens").unwrap();
+    let expected = open_layers(&local, &ranged_opts, 10).unwrap().remove(0).read_all().unwrap();
+    same_content(&reopened.read_all().unwrap(), &expected);
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 /// A remote FlatGeobuf whose header is longer than the first request, without an index, and one
@@ -1383,7 +1836,7 @@ fn remote_flatgeobuf_streams_long_headers_and_small_files() {
     let schema = DeclaredSchema {
         name: Some("long".into()),
         description: Some("d".repeat(40_000)),
-        geometry: Some(DeclaredGeometry { kind: Some(wbvector::GeometryType::Point), ..Default::default() }),
+        geometry: Some(DeclaredGeometry { kind: Some(crate::vector::GeometryType::Point), ..Default::default() }),
         ..Default::default()
     };
     let options = FlatGeobufWriteOptions { index: FlatGeobufIndex::Disabled, ..Default::default() };
@@ -1676,7 +2129,7 @@ fn remote_geojson_streams_what_the_whole_read_reads() {
 #[test]
 fn sql_on_a_geopackage_matches_the_query_on_the_whole_layer() {
     let mut t = Layer::new("t");
-    t.crs = Some(wbvector::Crs::new().with_epsg(4326));
+    t.crs = Some(crate::vector::Crs::new().with_epsg(4326));
     t.add_field(FieldDef::new("id", FieldType::Integer));
     t.add_field(FieldDef::new("name", FieldType::Text));
     // A field named as `id` qualified by the table's name: `t.id` in a query is `id`.
@@ -1844,4 +2297,27 @@ fn gml_layers_stream_as_the_whole_document_reads_them() {
     let parcel = whole.into_resolved_layers().remove(1);
     crate::write_vector(&[parcel], expected.to_str().unwrap(), &options.write).unwrap();
     assert_eq!(std::fs::read_to_string(streamed).unwrap(), std::fs::read_to_string(expected).unwrap());
+}
+
+/// A stream of an OpenStreetMap PBF layer hands out the chunks its thread sends in batches of the
+/// size asked for, and stops that thread when it is dropped.
+#[test]
+#[cfg(all(feature = "osm", not(target_family = "wasm")))]
+fn osm_relation_stream_honours_its_batch_and_cancels_the_thread_when_dropped() {
+    let features = (0..5).map(|id| Feature { fid: id, geometry: None, attributes: Vec::new() }).collect::<Vec<_>>();
+    let mut source = OsmSource {
+        path: String::new(),
+        layer: 3,
+        state: OsmState::Done,
+        batch: 2,
+        pending: features.into_iter(),
+        sent: false,
+        cancel: std::sync::Arc::default(),
+    };
+    let cancel = source.cancel.clone();
+    let sizes: Vec<usize> = std::iter::from_fn(|| source.next_batch().unwrap().map(|b| b.len())).collect();
+    assert_eq!(sizes, [2, 2, 1]);
+    assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+    drop(source);
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
 }

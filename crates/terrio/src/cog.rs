@@ -827,17 +827,30 @@ pub fn open_raster_lazy(path: &str) -> Result<LazyRaster> {
 /// Opens `path` to be written through [`LazyRaster::write`] (a strip of rows at a time when its
 /// reader reads by window), or `None` when it is left to the whole read: files of the formats
 /// [`crate::formats::RasterDriver::reads_by_window`] names are opened, others (such as Esri ASCII
-/// grids) are not. A `GDAL:` path, or a file the lazy reader cannot open (one only GDAL's
-/// fallback reads), is left to the whole read, which reports any error; so is a VRT it cannot
-/// read by window (its sources resampled, or read whole themselves). A file its lazy reader
-/// reads whole at open (an interlaced PNG) is returned, read, and written whole.
+/// grids) are not; a Zarr store is known by any name the Zarr reader takes (`ZARR:"store"`, a
+/// directory by its layout, a remote `.zarr` location). A `GDAL:` path, or a file the lazy reader
+/// cannot open (one only GDAL's fallback reads), is left to the whole read, which reports any
+/// error; so is a VRT it cannot read by window (its sources resampled, or read whole themselves),
+/// and a Zarr group of more than one array named by the group. A file its lazy reader reads
+/// whole at open (an interlaced PNG) is returned, read, and written whole.
 pub fn open_raster_by_window(path: &str) -> Option<LazyRaster> {
     use crate::formats::RasterDriver;
-    let driver = RasterDriver::for_extension(path);
+    let driver = window_driver(path);
     if !driver.is_some_and(RasterDriver::reads_by_window) || path.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("GDAL:")) {
         return None;
     }
-    LazyRaster::open(path).ok().filter(|r| driver != Some(RasterDriver::VRT) || r.reads_by_window())
+    LazyRaster::open(path).ok().filter(|r| !matches!(driver, Some(RasterDriver::VRT | RasterDriver::Zarr)) || r.reads_by_window())
+}
+
+/// The driver [`open_raster_by_window`] takes `path` for: its extension's (a file in a remote
+/// store's tree, `s3://b/x.zarr/m.vrt`, is a VRT), else Zarr for a name the Zarr reader takes.
+fn window_driver(path: &str) -> Option<crate::formats::RasterDriver> {
+    let driver = crate::formats::RasterDriver::for_extension(path);
+    #[cfg(feature = "zarr")]
+    if driver.is_none() && crate::drivers::zarr::parse_name(path).is_some() {
+        return Some(crate::formats::RasterDriver::Zarr);
+    }
+    driver
 }
 
 /// A raster a public constructor opened (callers may hand them untrusted files), unless it
@@ -2286,6 +2299,16 @@ impl LazyRaster {
     /// # Ok::<(), terrio::Error>(())
     /// ```
     pub fn write(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
+        // A COG's writer compresses with a thread's buffers each: under a memory limit, with as
+        // many threads as the limit holds (the file is the same, written more slowly).
+        let cog = options.driver.or_else(|| RasterDriver::for_extension(path)) == Some(RasterDriver::Cog);
+        match cog.then(|| crate::ops::strips::memory_threads(crate::usable_memory(), crate::par::pool_threads())).flatten() {
+            Some(threads) => crate::par::with_thread_limit(threads, || self.write_to(path, options)),
+            None => self.write_to(path, options),
+        }
+    }
+
+    fn write_to(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<()> {
         let context = crate::stac::AssetReadContext::capture(self.asset_policy.clone());
         context.check()?;
         let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
@@ -2405,19 +2428,22 @@ impl LazyRaster {
             header.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
         }
         let rows = crate::ops::strips::strip_rows(width, bands, value_size, block);
-        let mut out = crate::ops::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref())?;
+        // Read on this thread, the next strip while the writer's thread compresses the last, and
+        // handed to it once it is done (none queued): two strips at a time. Strips of whole rows of
+        // a GeoTIFF's blocks read each block once, which the cache would keep for nothing (a VRT's
+        // sources' blocks may straddle its strips).
+        let mut out = crate::ops::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref(), 0)?;
         let read = WindowOptions::default();
-        crate::ops::strips::pipelined(
-            height.div_ceil(rows),
-            |i| {
-                let y = i * rows;
-                let h = rows.min(height - y);
-                let window = Window::new(0, y, width, h);
-                let mask = if source_mask { self.read_mask(window, None)? } else { None };
-                Ok((self.read_window(window, &read)?.raster.data, h, mask))
-            },
-            |_, (data, h, mask)| out.write_masked(data, h, mask),
-        )?;
+        let once = block.is_some() && matches!(self.inner, Inner::Tiff(_));
+        for y in (0..height).step_by(rows) {
+            let h = rows.min(height - y);
+            let window = Window::new(0, y, width, h);
+            // A mask's blocks need not line up with the strips: its chunks stay cacheable.
+            let mask = if source_mask { self.read_mask(window, None)? } else { None };
+            let mut pixels = || self.read_window(window, &read);
+            let data = if once { crate::block_cache::read_once(pixels) } else { pixels() }?.raster.data;
+            out.write_masked(data, h, mask)?;
+        }
         if let Some(copy) = &copy {
             self.write_overviews(copy, &mut out, source_mask)?;
         }
@@ -2721,28 +2747,23 @@ impl LazyRaster {
                 Inner::Tiff(t) => t.levels.get(i + 1).map(|l| l.block.1),
                 _ => None,
             };
-            let rows = crate::ops::strips::strip_rows(
-                width,
-                bands,
-                value_size,
-                crate::ops::strips::bounded_alignment(width, bands, value_size, block),
-            );
+            let aligned = crate::ops::strips::bounded_alignment(width, bands, value_size, block);
+            let rows = crate::ops::strips::strip_rows(width, bands, value_size, aligned);
             let read = WindowOptions { bands: Vec::new(), overview: Some(i) };
-            crate::ops::strips::pipelined(
-                height.div_ceil(rows),
-                |n| {
-                    let window = Window::new(0, n * rows, width, rows.min(height - n * rows));
-                    let mask = if source_mask {
-                        Some(self.read_level_mask(window, Some(i))?.ok_or_else(|| {
-                            Error::InvalidData(format!("overview {i} has no mask of its own, though the source's mask is copied with it"))
-                        })?)
-                    } else {
-                        None
-                    };
-                    Ok((self.read_window(window, &read)?.raster.data, window.height, mask))
-                },
-                |_, (data, h, mask)| out.write_level(i + 1, data, h, mask),
-            )?;
+            // As the full resolution's strips (see `LazyRaster::write`).
+            for y in (0..height).step_by(rows) {
+                let window = Window::new(0, y, width, rows.min(height - y));
+                let mask = if source_mask {
+                    Some(self.read_level_mask(window, Some(i))?.ok_or_else(|| {
+                        Error::InvalidData(format!("overview {i} has no mask of its own, though the source's mask is copied with it"))
+                    })?)
+                } else {
+                    None
+                };
+                let mut pixels = || self.read_window(window, &read);
+                let data = if aligned.is_some() { crate::block_cache::read_once(pixels) } else { pixels() }?.raster.data;
+                out.write_level(i + 1, data, window.height, mask)?;
+            }
         }
         Ok(())
     }
@@ -4999,8 +5020,9 @@ impl TiffRaster {
         // multi-threaded read of a whole image skips its block cache (`GDAL_NUM_THREADS` above 1,
         // `GTiffDataset::IRasterIO` and `MultiThreadedRead`; terrio does so whatever its thread
         // count and codec): the output holds them, and the cache would double the read's memory.
+        // Nor does a read of a copy that reads each chunk once ([`crate::block_cache::read_once`]).
         let whole = whole_uncached && blocks_beyond_one && w == Window::full(lw, lh) && (planar || bands.iter().copied().eq(1..=spp));
-        let keep = caching && !whole;
+        let keep = caching && !whole && !crate::block_cache::reading_once();
         let mut misses: Vec<u32> = if caching {
             let mut misses = Vec::new();
             crate::dataset::fallible::reserve(&mut misses, wanted.len(), what)?;
@@ -5845,6 +5867,19 @@ fn check_max_threads(max_threads: usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A file in a remote Zarr store's tree is taken for its own format (a VRT stays a VRT, and
+    /// is opened only when it reads by window); a store's names are Zarr.
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn window_reads_take_files_in_a_zarr_tree_for_their_own_format() {
+        use crate::formats::RasterDriver;
+        assert_eq!(window_driver("s3://b/x.zarr/m.vrt"), Some(RasterDriver::VRT));
+        assert_eq!(window_driver("https://h/x.zarr/m.tif"), Some(RasterDriver::GTiff));
+        assert_eq!(window_driver("s3://b/x.zarr"), Some(RasterDriver::Zarr));
+        assert_eq!(window_driver("s3://b/x.zarr/group/array"), Some(RasterDriver::Zarr));
+        assert_eq!(window_driver("ZARR:\"/data/x\""), Some(RasterDriver::Zarr));
+    }
+
     /// A GeoTIFF is opened to be copied by window; a format read whole, or a file the lazy reader
     /// cannot open (which the whole read may still read, through GDAL, or report), is left to
     /// the whole read.
@@ -6500,6 +6535,25 @@ mod tests {
         read_f64(&mut r, Window::full(16, 16), &[1, 1], None);
         read_f64(&mut r, Window::full(16, 16), &[1, 1], None);
         assert_eq!(crate::block_cache::tests::take_lookups(), (1, 1), "a one-chunk read of a band asked twice is cached");
+    }
+
+    /// A window read in `block_cache::read_once` (a strip of a streamed copy) leaves the chunks it
+    /// decodes out of the cache, and still takes those the cache holds; the next read keeps them.
+    #[test]
+    fn a_window_read_once_leaves_its_chunks_out_of_the_cache() {
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiled.tif");
+        write_tiled_tiff(&path, (70, 50, 1), sequence(DataType::U16, 70 * 50, 1), &[]);
+        let mut r = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let strip = Window::new(0, 0, 70, 32);
+        let first = crate::block_cache::read_once(|| read_f64(&mut r, strip, &[1], None));
+        assert!(!crate::block_cache::reading_once(), "the scope ends with the call");
+        assert_eq!(crate::block_cache::tests::take_lookups(), (0, 5 * 2));
+        assert_eq!(read_f64(&mut r, strip, &[1], None), first);
+        assert_eq!(crate::block_cache::tests::take_lookups(), (0, 5 * 2), "read once: none of its tiles was kept");
+        crate::block_cache::read_once(|| read_f64(&mut r, strip, &[1], None));
+        assert_eq!(crate::block_cache::tests::take_lookups(), (5 * 2, 0), "the tiles the cache holds are taken");
     }
 
     /// `approx_min_max` returns the range stored in a PAM sidecar without decoding a chunk.
@@ -7442,7 +7496,7 @@ mod tests {
         });
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "jxl", not(target_family = "wasm")))]
     fn check_pool_codec_budget(cap: usize) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         crate::set_max_threads(cap).unwrap();
@@ -7453,46 +7507,99 @@ mod tests {
         let config = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
         let ds =
             RasterDataset::with_driver(crate::raster::Raster::from_data_native(config, data.clone()).unwrap(), RasterDriver::GTiff, false);
-        let mut codecs = vec!["JPEG"];
-        if cfg!(feature = "jxl") {
-            codecs.push("JXL");
-        }
-        for codec in codecs {
-            let path = dir.path().join(format!("{codec}.tif"));
-            let options = crate::RasterWriteOptions {
-                driver: Some(RasterDriver::GTiff),
-                compression: Some(codec.into()),
-                tile_size: Some(16),
-                creation_options: vec![("INTERLEAVE".into(), "PIXEL".into())],
-                ..Default::default()
-            };
-            crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
-            let expected = crate::open_raster(path.to_str().unwrap()).unwrap().raster.data.to_f64_vec();
-            if codec == "JXL" {
-                assert_eq!(expected, data.to_f64_vec());
-            }
+        let path = dir.path().join("JXL.tif");
+        let options = crate::RasterWriteOptions {
+            driver: Some(RasterDriver::GTiff),
+            compression: Some("JXL".into()),
+            tile_size: Some(16),
+            creation_options: vec![("INTERLEAVE".into(), "PIXEL".into())],
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+        let expected = crate::open_raster(path.to_str().unwrap()).unwrap().raster.data.to_f64_vec();
+        assert_eq!(expected, data.to_f64_vec());
+        crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+        let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let actual = reader.read_window(Window::full(cols, rows), &Default::default()).unwrap();
+        assert_eq!(actual.raster.data.to_f64_vec(), expected);
+        assert_eq!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed), 0, "JPEG XL, a pool codec, has no scoped decoders or copiers");
+        true
+    }
+
+    /// A thread limit of `cap` decodes JPEG tiles on workers beside the caller, as
+    /// `RAYON_NUM_THREADS=cap` does, and not on the calling thread alone, and the decode workers
+    /// and the band copy threads together stay within it. (A JPEG tile of a TIFF is decoded by
+    /// terrio's own decoder, which runs on whichever thread decodes the chunk and never enters the
+    /// pool: only `jpeg::decode_file`, which TIFF chunks do not use, falls back to
+    /// `jpeg-decoder`.)
+    #[cfg(not(target_family = "wasm"))]
+    fn check_jpeg_budget(cap: usize, copy_groups_expected: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::set_max_threads(cap).unwrap();
+        let _serial = crate::block_cache::tests::cache_test_guard(0);
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows, bands) = (160, 160, 3);
+        let data = sequence(DataType::U8, cols * rows * bands, 7);
+        let config = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+        let ds = RasterDataset::with_driver(crate::raster::Raster::from_data_native(config, data).unwrap(), RasterDriver::GTiff, false);
+        let path = dir.path().join("jpeg.tif");
+        let options = crate::RasterWriteOptions {
+            driver: Some(RasterDriver::GTiff),
+            compression: Some("JPEG".into()),
+            tile_size: Some(16),
+            creation_options: vec![("INTERLEAVE".into(), "PIXEL".into())],
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+        let path = path.to_str().unwrap();
+        // With 100 tiles of 3 bands, a limit of 16 or more also copies the bands on threads of their own.
+        assert_eq!(copy_groups(bands, 100), copy_groups_expected);
+        let read = || LazyRaster::open(path).unwrap().read_window(Window::full(cols, rows), &Default::default()).unwrap();
+        let serial = crate::with_thread_limit(1, read).raster.data.to_f64_vec();
+        // The workers reserved depend on the copy threads, so the count is bounded, not exact: at
+        // least one decoder runs, and all the threads fit in the limit.
+        for whole in [false, true] {
+            crate::geotiff::PEAK_WORKERS.store(0, Relaxed);
             crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
-            let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
-            let actual = reader.read_window(Window::full(cols, rows), &Default::default()).unwrap();
-            assert_eq!(actual.raster.data.to_f64_vec(), expected);
-            assert_eq!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed), 0, "pool codec {codec} has no scoped decoders or copiers");
+            let got = if whole { crate::open_raster(path).unwrap() } else { read() };
+            assert_eq!(got.raster.data.to_f64_vec(), serial);
+            let (decoders, cpu) = (crate::geotiff::PEAK_WORKERS.load(Relaxed), crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed));
+            assert!((1..cap).contains(&decoders), "whole {whole}: {decoders} decode workers under a limit of {cap}");
+            assert!(cpu < cap, "whole {whole}: {cpu} decode and copy workers under a limit of {cap}");
+            if copy_groups_expected > 1 && !whole {
+                assert!(cpu > decoders, "the read ran no band copy threads: {cpu} CPU workers, {decoders} decoders");
+            }
+            assert_eq!(crate::geotiff::LIVE_WORKERS.load(Relaxed), 0);
+            assert_eq!(crate::geotiff::LIVE_CPU_WORKERS.load(Relaxed), 0);
         }
         true
     }
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn a_thread_limit_decodes_jpeg_tiles_in_parallel() {
+        crate::par::alone(60, || check_jpeg_budget(4, 1));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_thread_limit_bounds_jpeg_decoders_and_band_copiers_together() {
+        crate::par::alone(60, || check_jpeg_budget(16, 3));
+    }
+
+    #[cfg(all(feature = "jxl", not(target_family = "wasm")))]
+    #[test]
     fn one_cpu_pool_codecs_do_not_overlap_scoped_workers() {
         crate::par::alone(60, || check_pool_codec_budget(1));
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "jxl", not(target_family = "wasm")))]
     #[test]
     fn two_cpu_pool_codecs_do_not_overlap_scoped_workers() {
         crate::par::alone(60, || check_pool_codec_budget(2));
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "jxl", not(target_family = "wasm")))]
     #[test]
     fn sixteen_cpu_pool_codecs_do_not_overlap_scoped_workers() {
         crate::par::alone(60, || check_pool_codec_budget(16));
@@ -8480,6 +8587,36 @@ mod tests {
 
             // Local file streamed to another path (`by_rows`): still accepted for streaming copy.
             assert!(local.overviews_to_copy(&other_str, &cog_auto).unwrap().is_some());
+            true
+        });
+    }
+
+    /// A COG written from a COG under a memory limit, with the threads and the rows of tiles it
+    /// holds, is the file written without the limit: its pixels and its copied overviews.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_cog_copied_under_a_memory_limit_is_the_file_copied_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.tif");
+        let (cols, rows) = (2048usize, 2048usize);
+        let values: Vec<u16> = (0..cols * rows).map(|i| ((i * 31 + i / cols * 7) % 4099) as u16).collect();
+        let cfg = crate::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let ds = RasterDataset::new(crate::Raster::from_data_native(cfg, crate::raster::RasterData::U16(values)).unwrap(), false);
+        let options =
+            crate::RasterWriteOptions { driver: Some(RasterDriver::Cog), compression: Some("DEFLATE".into()), ..Default::default() };
+        crate::write_raster_dataset(&ds, src.to_str().unwrap(), &options).unwrap();
+        let src = src.to_str().unwrap().to_string();
+        let (free, capped) = (dir.path().join("free.tif"), dir.path().join("capped.tif"));
+        let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
+        crate::par::alone(120, move || {
+            LazyRaster::open(&src).unwrap().write(&free_path, &options).unwrap();
+            let written = {
+                let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
+                LazyRaster::open(&src).unwrap().write(&capped_path, &options)
+            };
+            written.unwrap();
+            assert_eq!(std::fs::read(&free_path).unwrap(), std::fs::read(&capped_path).unwrap());
+            assert!(crate::open_raster_lazy(&capped_path).unwrap().overviews().len() >= 2, "the overviews are copied");
             true
         });
     }

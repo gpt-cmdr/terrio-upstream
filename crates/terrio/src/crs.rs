@@ -416,6 +416,16 @@ impl SpatialRef {
     pub fn same_as(&self, other: &Self) -> bool {
         self.as_core().same_as(&other.as_core())
     }
+    /// Whether these definitions are semantically equivalent (GDAL 3.12.1 `OSRIsSameEx`),
+    /// optionally ignoring axis order.
+    pub fn is_same(&self, other: &Self, ignore_axis_order: bool) -> bool {
+        self.as_core().is_same(&other.as_core(), ignore_axis_order)
+    }
+    /// Whether two literal CRS definition strings are semantically equivalent (GDAL 3.12.1
+    /// `OSRIsSameEx`), optionally ignoring axis order.
+    pub fn is_same_definitions(a: &str, b: &str, ignore_axis_order: bool) -> Result<bool> {
+        terrio_crs::SpatialRef::is_same_definitions(a, b, ignore_axis_order).map_err(Into::into)
+    }
     /// The ESRI authority only when retained parameters agree with its registry definition.
     pub(crate) fn trusted_esri(&self) -> Option<u32> {
         self.as_core().trusted_esri()
@@ -473,7 +483,7 @@ impl SpatialRef {
     /// NULs is the text before them. WKT terrio wrote, by [`SpatialRef::apply_to_layer`] or to
     /// any file, has no NUL (a name with one, from a PROJJSON name, is cut there, as PROJ 9.8.1
     /// gives the name), so it reads back as the CRS. A raster's CRS is read so too.
-    pub fn from_layer(layer: &wbvector::Layer) -> Self {
+    pub fn from_layer(layer: &crate::vector::Layer) -> Self {
         let wkt = layer.crs_wkt().and_then(file_wkt);
         let mut s = Self { epsg: layer.crs_epsg(), wkt, ..Default::default() };
         if s.epsg.is_none()
@@ -488,7 +498,7 @@ impl SpatialRef {
     /// (see [`SpatialRef::to_crs_info`]): a name with a NUL (from a PROJJSON name) is cut there,
     /// as PROJ 9.8.1 gives the name, so that [`SpatialRef::from_layer`] and a file written from
     /// the layer read back as this CRS.
-    pub fn apply_to_layer(&self, layer: &mut wbvector::Layer) {
+    pub fn apply_to_layer(&self, layer: &mut crate::vector::Layer) {
         layer.set_crs_epsg(self.epsg);
         layer.set_crs_wkt(self.to_file_wkt());
     }
@@ -939,7 +949,7 @@ mod nul_tests {
             None
         );
         assert_eq!(super::file_wkt("A[\"a\"\"b\0c\"]"), None);
-        let mut layer = wbvector::Layer::new("p");
+        let mut layer = crate::vector::Layer::new("p");
         layer.set_crs_wkt(Some(format!("{derived}\0\0")));
         assert_eq!(super::SpatialRef::from_layer(&layer).wkt.as_deref(), Some(derived));
     }

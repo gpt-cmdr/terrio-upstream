@@ -5,7 +5,7 @@ WebAssembly for browsers and Node.js. Datasets are opened from bytes, with a fil
 format, and written back to bytes. Try it without installing anything on the [Playground](playground.md).
 
 ```js
-import init, { open, fromGeoJSON, fromArrowIPC, rasterFromArray, registerGrid, transformPoints, describeCrs, listCrs } from "terrio-js";
+import init, { open, fromGeoJSON, fromArrowIPC, rasterFromArray, registerGrid, transformPoints, describeCrs, crsEquals, listCrs } from "terrio-js";
 import { tableFromIPC, tableToIPC } from "apache-arrow";
 
 await init(); // in Node.js: await init({ module_or_path: fs.readFileSync(wasmPath) })
@@ -236,7 +236,7 @@ snapshot:
 
 [`terrio-crs`](crs.md#standalone-npm-package) is a package of its own, not a module of
 `terrio-js`: terrio's CRS engine and its EPSG, ESRI and IAU_2015 registries, with
-`transformPoints`, `describeCrs`, `listCrs`, the `crsTo...` writers, `registerGrid` and
+`transformPoints`, `describeCrs`, `crsEquals`, `listCrs`, the `crsTo...` writers, `registerGrid` and
 `takeWarnings` as this package has them, and nothing that reads or writes a dataset. It suits
 pages that transform coordinates or offer a CRS picker, and holds the catalog as plain JSON
 (`terrio-crs/crs.json`) for pages that need no WebAssembly at all.
@@ -596,9 +596,11 @@ read only from files, by the command line, Python and Rust). See
 
 `toBytes` takes a vector dataset's layer creation options in `creationOptions`, by their GDAL
 names, as `terrio convert --lco` takes them (CSV `GEOMETRY` and `SEPARATOR`, GeoJSON `RFC7946`,
-XLSX `HEADER_STYLE`, vector tile `MAXZOOM`...). A name no writer of the output takes, or a name
-given twice (names are case-insensitive), is an error; as with `--lco`, outputs other than XLSX
-and vector tiles accept both the CSV and the GeoJSON names, and each applies to its own format
+XLSX `HEADER_STYLE`, GML `SRSNAME_FORMAT` and `COMPOUND_CURVE`, GeoParquet `COMPRESSION`, `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` (`ZSTD`
+needs a build with the `libzstd` feature, which the WebAssembly package does not have), vector
+tile `MAXZOOM`...). A name no writer of the output takes, or a name given twice (names are
+case-insensitive), is an error; as with `--lco`, outputs other than XLSX, GeoParquet and vector
+tiles accept both the CSV and the GeoJSON names, and each applies to its own format
 only:
 
 ```js
@@ -853,6 +855,10 @@ See [CLI supported scope](cli.md#parquet-metadata-files); no data pages are vali
 `gpkgRepackBytes(bytes)` returns a compacted `Uint8Array` copy of a self-contained image.
 Read the in-memory result with `vsiRead(path)`. Encoded records, indexes, rowids and schema SQL
 are retained. See [supported scope](cli.md#geopackage-repacking).
+
+`importInterlisGpkg(bytes, epsg)` imports INTERLIS 2.3 (XTF) bytes, up to 256 MiB, and returns
+`{ data, report }`: the bytes of a GeoPackage with its relations, and the counts of what was
+written and left unrelated. See [INTERLIS import](cli.md#interlis-import).
 
 ## GeoPackage validation
 

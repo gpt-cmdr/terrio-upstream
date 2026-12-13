@@ -13,6 +13,7 @@ pub(crate) mod cursor;
 use super::profile::LayerProfile;
 use crate::crs::SpatialRef;
 use crate::vector::cursor::{DecodeBudget, GeometryRead};
+use crate::vector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 use crate::{Error, Result};
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector, WIPOffset};
 pub(crate) use flatgeobuf::packed_r_tree::{NodeItem, PackedRTree, calc_extent, hilbert_sort};
@@ -20,7 +21,6 @@ use flatgeobuf::{
     Column, ColumnArgs, ColumnType, Crs, CrsArgs, Feature as FgbFeature, FeatureArgs, Geometry as FgbGeometry, GeometryArgs,
     GeometryType as FgbType, Header, HeaderArgs,
 };
-use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 mod output;
 pub(crate) use output::DeclaredEncoder;
@@ -130,10 +130,11 @@ pub(crate) fn parse_header(buf: &[u8]) -> Result<(Layer, FgbHeader)> {
         }
         let source = format!("FlatGeobuf layer '{}'", layer.name);
         if let Some(wkt) = crs.wkt().and_then(|w| super::stored_crs::definition(w, (!declared_epsg).then_some(source.as_str()))) {
-            let s = SpatialRef::from_wkt(wkt);
             layer.set_crs_wkt(Some(wkt.to_string()));
+            // A declared EPSG code is kept: identifying the WKT (which indexes the whole EPSG
+            // table) only fills in a missing one.
             if layer.crs_epsg().is_none() {
-                layer.set_crs_epsg(s.epsg);
+                layer.set_crs_epsg(SpatialRef::from_wkt(wkt).epsg);
             }
         }
     }
@@ -455,7 +456,31 @@ impl PreparedIndex {
     }
 }
 
-/// A remote FlatGeobuf file (a URL whose file name ends in `.fgb`) with a spatial index, read with
+/// Whether the remote file at `path` is a FlatGeobuf file: its URL's file name (a query string
+/// aside) ends in `.fgb`, or names no driver (an object key or a signed URL without an extension)
+/// and the file shows FlatGeobuf's magic number in its first bytes, which GDAL identifies it by
+/// too. Those bytes are the ones the read after this one requests first, from the process-wide
+/// cache. A feature service's request is not looked at: its service driver reads it. The request
+/// for the bytes is made under the asset read policy (a URL it refuses is not requested, and is
+/// left to the readers that report the refusal) and fails to `false` for the same reason.
+#[cfg(remote)]
+pub(crate) fn is_remote(path: &str) -> bool {
+    use crate::formats::{RasterDriver, VectorDriver};
+    let location = crate::vfs::Location::parse(path);
+    let Some(remote) = location.remote() else { return false };
+    let name = location.file_name();
+    match VectorDriver::for_extension(&name) {
+        Some(driver) => driver == VectorDriver::FlatGeobuf,
+        None => {
+            RasterDriver::for_extension(&name).is_none()
+                && !crate::stream::feature_service(path)
+                && crate::http::head(&remote, crate::http::FIRST_READ).is_ok_and(|head| crate::formats::sniff(&head) == Some("FLATGEOBUF"))
+        }
+    }
+}
+
+/// A remote FlatGeobuf file (a URL whose file name ends in `.fgb`, or names no driver and shows
+/// FlatGeobuf's magic number: see [`is_remote`]) with a spatial index, read with
 /// a bbox by range requests: its header, the index nodes on the way a level at a time, then the
 /// features found, each step's ranges fetched together through the block cache. Its layer is named
 /// after the file. `None` for other paths and for a file without an index, which the general
@@ -466,7 +491,7 @@ pub(crate) fn read_remote(path: &str, bbox: (f64, f64, f64, f64)) -> Result<Opti
     let location = crate::vfs::Location::parse(path);
     let Some(remote) = location.remote() else { return Ok(None) };
     let name = location.file_name();
-    if VectorDriver::for_extension(&name) != Some(VectorDriver::FlatGeobuf) {
+    if !is_remote(path) {
         return Ok(None);
     }
     crate::formats::check_driver_allowed("FlatGeobuf", path, crate::formats::Kind::Vector)?;
@@ -484,6 +509,288 @@ pub(crate) fn read_remote(path: &str, bbox: (f64, f64, f64, f64)) -> Result<Opti
     let prefetch = |ranges: &[(u64, u64)]| -> Result<()> { Ok(prefetcher.prefetch(ranges)?) };
     let (_, layer) = read_impl(&mut file, len, Some(bbox), false, &prefetch, Some(&prepared))?;
     Ok(Some(crate::dataset::fix_layer(layer, &name, VectorDriver::FlatGeobuf)))
+}
+
+/// The most feature bytes [`remote_index_selects`] lets a read through the index hold in memory.
+#[cfg(remote)]
+const INDEX_READ_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(all(remote, test))]
+thread_local! {
+    /// A lower limit for a test of the thread.
+    pub(crate) static INDEX_READ_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether reading the features of the remote FlatGeobuf file at `path` that intersect `bbox`
+/// through its spatial index ([`read_remote`]) is the right route for a conversion: the file has an
+/// index, and the bounded index probe reads at most 4 MiB of index nodes (and at most
+/// `MAX_PROBE_RUNS` disjoint runs) while finding at most 16 MiB of features (their sizes in the
+/// file). Anything else is better streamed from a copy of the file, as an unfiltered conversion is.
+/// A filter whose extent share times the file's data size exceeds twice the 16 MiB limit (32 MiB)
+/// is not searched: the search would read a large part of the index for nothing. The search's
+/// requests are served from the cache to the read that follows. A read that fails is not an answer:
+/// `false`.
+#[cfg(remote)]
+pub(crate) fn remote_index_selects(path: &str, bbox: (f64, f64, f64, f64)) -> bool {
+    #[cfg(test)]
+    let limit = INDEX_READ_LIMIT.get().unwrap_or(INDEX_READ_BYTES);
+    #[cfg(not(test))]
+    let limit = INDEX_READ_BYTES;
+    // Refused as the copy it replaces is, before a request: left to that read to report.
+    if crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector)).is_err()
+        || crate::formats::check_driver_allowed("FlatGeobuf", path, crate::formats::Kind::Vector).is_err()
+    {
+        return false;
+    }
+    let Ok(_scope) = crate::stac::AssetReadPolicy::enter_nested(path) else { return false };
+    let Some(remote) = crate::vfs::Location::parse(path).remote() else { return false };
+    let Ok(mut file) = crate::http::RangeReader::open(&remote) else { return false };
+    let len = file.len();
+    let Ok(prepared) = PreparedIndex::open(&mut file, len) else { return false };
+    let info = &prepared.info;
+    if info.index_size == 0 {
+        return false;
+    }
+    let data = len.saturating_sub(info.header_size.saturating_add(info.index_size));
+    if extent_share(info.extent, bbox) * data as f64 > 2.0 * limit as f64 {
+        return false;
+    }
+    let prefetcher = file.clone();
+    let prefetch = |ranges: &[(u64, u64)]| -> Result<()> { Ok(prefetcher.prefetch(ranges)?) };
+    index_fits_within(&mut file, &prepared, len, data, super::corners_extent(bbox), limit, &prefetch).unwrap_or(false)
+}
+
+/// Bounded index-probe constants: read at most `PROBE_RUN_ITEMS` (160 KiB) per chunk, prefetch at
+/// most `PROBE_PREFETCH_BATCH` chunks at a time, and stop traversing once either accumulated
+/// feature bytes exceed `limit` or probed index bytes / disjoint runs exceed the traversal budget.
+#[cfg(remote)]
+const PROBE_RUN_ITEMS: u64 = 4096;
+#[cfg(remote)]
+const PROBE_PREFETCH_BATCH: usize = 8;
+#[cfg(remote)]
+const MAX_PROBE_RUNS: usize = 65_536;
+
+fn merge_runs(runs: &mut Vec<(u64, u64)>) {
+    runs.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in runs.drain(..) {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    *runs = merged;
+}
+
+/// Returns whether the features whose bounding box intersects `(x0, y0, x1, y1)` total at most
+/// `limit` bytes in the data section, while keeping probe memory and I/O bounded. Unlike
+/// [`index_matches`], node runs are read in bounded chunks, disjoint runs are capped, and leaf
+/// traversal stops as soon as the running feature-byte sum exceeds `limit` without retaining match
+/// entries.
+#[cfg(remote)]
+fn index_fits_within<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    prepared: &PreparedIndex,
+    file_len: u64,
+    data_len: u64,
+    (x0, y0, x1, y1): (f64, f64, f64, f64),
+    limit: u64,
+    prefetch: crate::sparse::Prefetch<'_>,
+) -> Result<bool> {
+    let (count, node_size) = (prepared.header.features_count, prepared.header.index_node_size);
+    let index_start = prepared.info.header_size;
+    let levels = level_bounds(count, node_size);
+    let (_, leaf_end) = levels[0];
+    let ns = node_size as u64;
+    let max_probe_index_bytes = limit.clamp(256 * 1024, 4 * 1024 * 1024);
+    let mut probed_index_bytes: u64 = 0;
+    let mut feature_bytes: u64 = 0;
+    let root = *levels.last().unwrap_or(&(0, 1));
+    let mut current: Vec<(u64, u64)> = vec![root];
+    for level in (0..levels.len()).rev() {
+        if current.is_empty() {
+            break;
+        }
+        let is_leaf = level == 0;
+        let mut next: Vec<(u64, u64)> = Vec::new();
+        // Split each run into bounded chunks and prefetch a small batch at a time.
+        let mut run_idx = 0;
+        let mut run_pos = current[0].0;
+        let mut batch: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(PROBE_PREFETCH_BATCH);
+        let mut batch_ranges: Vec<(u64, u64)> = Vec::with_capacity(PROBE_PREFETCH_BATCH);
+        while run_idx < current.len() {
+            batch.clear();
+            batch_ranges.clear();
+            while run_idx < current.len() && batch.len() < PROBE_PREFETCH_BATCH {
+                let (_, run_end) = current[run_idx];
+                let chunk_end = (run_pos + PROBE_RUN_ITEMS).min(run_end);
+                let read_end = if is_leaf { (chunk_end + 1).min(leaf_end) } else { chunk_end };
+                let off = index_start + run_pos * NODE_ITEM_LEN;
+                let len = (read_end - run_pos) * NODE_ITEM_LEN;
+                if probed_index_bytes.saturating_add(len) > max_probe_index_bytes {
+                    if batch.is_empty() {
+                        return Ok(false);
+                    }
+                    break;
+                }
+                probed_index_bytes = probed_index_bytes.saturating_add(len);
+                batch.push((run_pos, chunk_end, off, len));
+                batch_ranges.push((off, len));
+                if chunk_end < run_end {
+                    run_pos = chunk_end;
+                } else {
+                    run_idx += 1;
+                    if run_idx < current.len() {
+                        run_pos = current[run_idx].0;
+                    }
+                }
+            }
+            prefetch(&batch_ranges)?;
+            for &(a, b, off, len) in &batch {
+                let bytes = read_exact_at(r, file_len, off, len)?;
+                let item = |k: usize| -> (f64, f64, f64, f64, u64) {
+                    let c = &bytes[k * 40..k * 40 + 40];
+                    let f = |i: usize| f64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap_or_default());
+                    (f(0), f(1), f(2), f(3), u64::from_le_bytes(c[32..40].try_into().unwrap_or_default()))
+                };
+                for k in 0..(b - a) as usize {
+                    let (nx0, ny0, nx1, ny1, offset) = item(k);
+                    if nx0 > x1 || ny0 > y1 || nx1 < x0 || ny1 < y0 {
+                        continue;
+                    }
+                    if is_leaf {
+                        let end = ((k + 1) * 40 < bytes.len()).then(|| item(k + 1).4);
+                        feature_bytes = feature_bytes.saturating_add(end.unwrap_or(data_len).saturating_sub(offset));
+                        if feature_bytes > limit {
+                            return Ok(false);
+                        }
+                    } else {
+                        let child_level = levels[level - 1];
+                        if offset < child_level.0 || offset >= child_level.1 {
+                            return Err(bad("an index node points outside its level"));
+                        }
+                        let c_end = (offset + ns).min(child_level.1);
+                        match next.last_mut() {
+                            Some(last) if offset >= last.0 && offset <= last.1 => last.1 = last.1.max(c_end),
+                            _ => next.push((offset, c_end)),
+                        }
+                        if next.len() > MAX_PROBE_RUNS {
+                            merge_runs(&mut next);
+                            if next.len() > MAX_PROBE_RUNS {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+            }
+            if run_idx < current.len() && batch.len() < PROBE_PREFETCH_BATCH {
+                // Stopped filling the batch because the next chunk exceeded `max_probe_index_bytes`.
+                return Ok(false);
+            }
+        }
+        if !is_leaf {
+            merge_runs(&mut next);
+            current = next;
+            if current.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(feature_bytes <= limit)
+}
+
+/// The share of a file's extent `bbox` covers, per axis (an axis the extent has no width on counts
+/// whole when `bbox` reaches it): 1 without an extent.
+#[cfg(remote)]
+fn extent_share(extent: Option<[f64; 4]>, bbox: (f64, f64, f64, f64)) -> f64 {
+    let (x0, y0, x1, y1) = super::corners_extent(bbox);
+    let Some([ex0, ey0, ex1, ey1]) = extent else { return 1.0 };
+    let axis = |lo: f64, hi: f64, elo: f64, ehi: f64| {
+        if ehi > elo { (hi.min(ehi) - lo.max(elo)).max(0.0) / (ehi - elo) } else { f64::from(lo <= ehi && hi >= elo) }
+    };
+    axis(x0, x1, ex0, ex1) * axis(y0, y1, ey0, ey1)
+}
+
+/// A range of `len` bytes at `offset`, checked against the file's size before anything is
+/// allocated.
+fn read_exact_at<R: std::io::Read + std::io::Seek>(r: &mut R, file_len: u64, offset: u64, len: u64) -> Result<Vec<u8>> {
+    use std::io::SeekFrom;
+    // Lengths and offsets come from the file.
+    if offset.checked_add(len).is_none_or(|end| end > file_len) {
+        return Err(bad("truncated file"));
+    }
+    r.seek(SeekFrom::Start(offset))?;
+    let mut b = vec![0u8; usize::try_from(len).map_err(|_| bad("a read too large for this platform"))?];
+    r.read_exact(&mut b)?;
+    Ok(b)
+}
+
+/// The features whose bounding box intersects `(min_x, min_y, max_x, max_y)` (corners in order),
+/// found with the packed R-tree index, by file offset: (fid, offset in the data section, end offset
+/// or None for the file's end). Only the index nodes on the way are read, a level at a time.
+fn index_matches<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    prepared: &PreparedIndex,
+    file_len: u64,
+    (x0, y0, x1, y1): (f64, f64, f64, f64),
+    prefetch: crate::sparse::Prefetch<'_>,
+) -> Result<Vec<(u64, u64, Option<u64>)>> {
+    let (count, node_size) = (prepared.header.features_count, prepared.header.index_node_size);
+    let index_start = prepared.info.header_size;
+    let mut wanted: Vec<(u64, u64, Option<u64>)> = Vec::new();
+    let levels = level_bounds(count, node_size);
+    let (leaf_start, leaf_end) = levels[0];
+    let ns = node_size as u64;
+    // Nodes to visit at the current level: (first node, end), read a level at a time.
+    let root = *levels.last().unwrap_or(&(0, 1));
+    let mut current: Vec<(u64, u64)> = vec![root];
+    for level in (0..levels.len()).rev() {
+        let is_leaf = level == 0;
+        // Leaves are read with the next item, whose offset ends the last feature found.
+        let ranges: Vec<(u64, u64)> = current
+            .iter()
+            .map(|&(a, b)| {
+                let b = if is_leaf { (b + 1).min(leaf_end) } else { b };
+                (index_start + a * NODE_ITEM_LEN, (b - a) * NODE_ITEM_LEN)
+            })
+            .collect();
+        prefetch(&ranges)?;
+        let mut next = Vec::new();
+        for (&(a, b), &(off, len)) in current.iter().zip(&ranges) {
+            let bytes = read_exact_at(r, file_len, off, len)?;
+            let item = |k: usize| -> (f64, f64, f64, f64, u64) {
+                let c = &bytes[k * 40..k * 40 + 40];
+                let f = |i: usize| f64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap_or_default());
+                (f(0), f(1), f(2), f(3), u64::from_le_bytes(c[32..40].try_into().unwrap_or_default()))
+            };
+            for k in 0..(b - a) as usize {
+                let (nx0, ny0, nx1, ny1, offset) = item(k);
+                if nx0 > x1 || ny0 > y1 || nx1 < x0 || ny1 < y0 {
+                    continue;
+                }
+                if is_leaf {
+                    let fid = a + k as u64 - leaf_start;
+                    let end = ((k + 1) * 40 < bytes.len()).then(|| item(k + 1).4);
+                    wanted.push((fid, offset, end));
+                } else {
+                    // `offset` is the index of the child node's first item.
+                    let child_level = levels[level - 1];
+                    if offset < child_level.0 || offset >= child_level.1 {
+                        return Err(bad("an index node points outside its level"));
+                    }
+                    next.push((offset, (offset + ns).min(child_level.1)));
+                }
+            }
+        }
+        // Merge adjacent nodes into runs, to read them together.
+        merge_runs(&mut next);
+        current = next;
+        if current.is_empty() {
+            break;
+        }
+    }
+    wanted.sort_unstable_by_key(|w| w.1);
+    Ok(wanted)
 }
 
 fn read_impl<R: std::io::Read + std::io::Seek>(
@@ -506,91 +813,17 @@ fn read_impl<R: std::io::Read + std::io::Seek>(
     let mut layer = prepared.layer.clone();
     let header = &prepared.header;
     let info = prepared.info.clone();
-    // Lengths and offsets come from the file: they are checked against its size before anything
-    // is allocated.
-    let mut read_at = |offset: u64, len: u64| -> Result<Vec<u8>> {
-        if offset.checked_add(len).is_none_or(|end| end > file_len) {
-            return Err(bad("truncated file"));
-        }
-        r.seek(SeekFrom::Start(offset))?;
-        let mut b = vec![0u8; usize::try_from(len).map_err(|_| bad("a read too large for this platform"))?];
-        r.read_exact(&mut b)?;
-        Ok(b)
-    };
     let count = header.features_count;
-    let node_size = header.index_node_size;
-    let index_start = info.header_size;
+    let data_start = info.header_size + header.index_size;
     let isize = header.index_size;
-    let data_start = index_start + isize;
     if header_only {
         return Ok((info, layer));
     }
 
     // The features to read: (fid, offset in the data section, end offset or None for the file's
     // end).
-    let mut wanted: Vec<(u64, u64, Option<u64>)> = Vec::new();
-    match bbox {
-        Some((x0, y0, x1, y1)) if isize > 0 => {
-            let levels = level_bounds(count, node_size);
-            let (leaf_start, leaf_end) = levels[0];
-            let ns = node_size as u64;
-            // Nodes to visit at the current level: (first node, end), read a level at a time.
-            let root = *levels.last().unwrap_or(&(0, 1));
-            let mut current: Vec<(u64, u64)> = vec![root];
-            for level in (0..levels.len()).rev() {
-                let is_leaf = level == 0;
-                // Leaves are read with the next item, whose offset ends the last feature found.
-                let ranges: Vec<(u64, u64)> = current
-                    .iter()
-                    .map(|&(a, b)| {
-                        let b = if is_leaf { (b + 1).min(leaf_end) } else { b };
-                        (index_start + a * NODE_ITEM_LEN, (b - a) * NODE_ITEM_LEN)
-                    })
-                    .collect();
-                prefetch(&ranges)?;
-                let mut next = Vec::new();
-                for (&(a, b), &(off, len)) in current.iter().zip(&ranges) {
-                    let bytes = read_at(off, len)?;
-                    let item = |k: usize| -> (f64, f64, f64, f64, u64) {
-                        let c = &bytes[k * 40..k * 40 + 40];
-                        let f = |i: usize| f64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap_or_default());
-                        (f(0), f(1), f(2), f(3), u64::from_le_bytes(c[32..40].try_into().unwrap_or_default()))
-                    };
-                    for k in 0..(b - a) as usize {
-                        let (nx0, ny0, nx1, ny1, offset) = item(k);
-                        if nx0 > x1 || ny0 > y1 || nx1 < x0 || ny1 < y0 {
-                            continue;
-                        }
-                        if is_leaf {
-                            let fid = a + k as u64 - leaf_start;
-                            let end = ((k + 1) * 40 < bytes.len()).then(|| item(k + 1).4);
-                            wanted.push((fid, offset, end));
-                        } else {
-                            // `offset` is the index of the child node's first item.
-                            let child_level = levels[level - 1];
-                            if offset < child_level.0 || offset >= child_level.1 {
-                                return Err(bad("an index node points outside its level"));
-                            }
-                            next.push((offset, (offset + ns).min(child_level.1)));
-                        }
-                    }
-                }
-                // Merge adjacent nodes into runs, to read them together.
-                next.sort_unstable();
-                let mut merged: Vec<(u64, u64)> = Vec::new();
-                for (a, b) in next {
-                    match merged.last_mut() {
-                        Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                        _ => merged.push((a, b)),
-                    }
-                }
-                current = merged;
-                if current.is_empty() {
-                    break;
-                }
-            }
-            wanted.sort_unstable_by_key(|w| w.1);
-        }
+    let wanted = match bbox {
+        Some(bbox) if isize > 0 => index_matches(r, prepared, file_len, bbox, prefetch)?,
         _ => {
             // Every feature, in order, read through a buffer rather than the data section whole,
             // and decoded in parallel a chunk of about 8 MiB at a time. Without an index, a bbox
@@ -636,7 +869,7 @@ fn read_impl<R: std::io::Read + std::io::Seek>(
             check_count(fid, count)?;
             return Ok((info, layer));
         }
-    }
+    };
     let ranges: Vec<(u64, u64)> = wanted
         .iter()
         .map(|&(_, off, end)| {
@@ -645,6 +878,7 @@ fn read_impl<R: std::io::Read + std::io::Seek>(
         })
         .collect();
     prefetch(&ranges)?;
+    let mut read_at = |offset: u64, len: u64| read_exact_at(r, file_len, offset, len);
     // Features next to each other in the file, as a bbox's features mostly are, are read together
     // in runs of at most `RUN_BYTES`, then decoded in parallel. A feature is the bytes its size
     // prefix gives; one that does not fit in its run (or a range too long for one) is read alone.
@@ -948,25 +1182,30 @@ pub(crate) fn sorted_index(nodes: &mut [NodeItem], extent: &NodeItem, len: impl 
 pub(crate) struct FgbEncoder {
     geom_type: FgbType,
     has_z: bool,
+    has_m: bool,
     col_types: Vec<ColumnType>,
 }
 
 impl FgbEncoder {
     /// An encoder for the features of `layer` (its fields; its features are not read), whose
-    /// features `profile` describes.
+    /// features `profile` describes. FlatGeobuf carries a single layer-wide `has_z` / `has_m`
+    /// flag in its header, so in an inferred mixed-dimension layer coordinates without Z or M are
+    /// zero-filled (`0.0`) when any feature carries that dimension (unlike the declared-schema
+    /// writer, which enforces per-coordinate dimension presence).
     pub(crate) fn new(layer: &Layer, profile: &LayerProfile) -> Self {
         let fields = layer.schema.fields();
         Self {
             geom_type: layer_type(layer, profile),
             has_z: profile.geometry.has_z,
+            has_m: profile.geometry.has_m,
             col_types: fields.iter().enumerate().map(|(i, f)| column_type(profile, i, f)).collect(),
         }
     }
 
-    /// Whether `other` encodes features as this encoder does (same geometry type, Z and column
+    /// Whether `other` encodes features as this encoder does (same geometry type, Z, M and column
     /// types).
     pub(crate) fn same_encoding(&self, other: &FgbEncoder) -> bool {
-        (self.geom_type, self.has_z, &self.col_types) == (other.geom_type, other.has_z, &other.col_types)
+        (self.geom_type, self.has_z, self.has_m, &self.col_types) == (other.geom_type, other.has_z, other.has_m, &other.col_types)
     }
 
     /// What [`decode_feature`] needs to decode the features this encoder encodes.
@@ -974,7 +1213,7 @@ impl FgbEncoder {
         FgbHeader {
             geometry_type: self.geom_type,
             has_z: self.has_z,
-            has_m: false,
+            has_m: self.has_m,
             columns: self.col_types.clone(),
             features_count: 0,
             index_node_size: 0,
@@ -986,12 +1225,13 @@ impl FgbEncoder {
     /// Each feature as a size-prefixed flatbuffer, with its index node (bounds, and the
     /// feature's number from `first` in `offset`), encoded in parallel.
     pub(crate) fn encode(&self, features: &[Feature], first: u64) -> Vec<(Vec<u8>, NodeItem)> {
-        let (geom_type, has_z, col_types) = (self.geom_type, self.has_z, &self.col_types);
+        let (geom_type, has_z, has_m, col_types) = (self.geom_type, self.has_z, self.has_m, &self.col_types);
+        let coord_bytes = 16 + usize::from(has_z) * 8 + usize::from(has_m) * 8;
         crate::par::map_range(features.len(), |i| {
             let f = &features[i];
             // Sized for the coordinates, so that the buffer is not regrown as it fills.
             let coords = f.geometry.as_ref().map_or(0, crate::vector::coord_count);
-            let mut fbb = FlatBufferBuilder::with_capacity(1024 + coords * if has_z { 24 } else { 16 } + f.attributes.len() * 16);
+            let mut fbb = FlatBufferBuilder::with_capacity(1024 + coords * coord_bytes + f.attributes.len() * 16);
             let mut node = NodeItem::create(first + i as u64);
             if let Some(b) = f.geometry.as_ref().and_then(|g| g.bbox()) {
                 node.min_x = b.min_x;
@@ -999,7 +1239,7 @@ impl FgbEncoder {
                 node.max_x = b.max_x;
                 node.max_y = b.max_y;
             }
-            let geometry = f.geometry.as_ref().map(|g| build_geometry(&mut fbb, g, geom_type == FgbType::Unknown, (has_z, false)));
+            let geometry = f.geometry.as_ref().map(|g| build_geometry(&mut fbb, g, geom_type == FgbType::Unknown, (has_z, has_m)));
             let mut props = Vec::new();
             for (ci, (v, t)) in f.attributes.iter().zip(col_types).enumerate() {
                 write_property(&mut props, ci as u16, v, *t);
@@ -1046,6 +1286,7 @@ impl FgbEncoder {
                 envelope,
                 geometry_type: self.geom_type,
                 has_z: self.has_z,
+                has_m: self.has_m,
                 columns,
                 features_count: count,
                 index_node_size: if index { NODE_SIZE } else { 0 },
@@ -1073,7 +1314,7 @@ fn layer_type(layer: &Layer, profile: &LayerProfile) -> FgbType {
 }
 
 fn geometry_type(kind: Option<GeometryType>) -> FgbType {
-    match kind {
+    match kind.map(GeometryType::to_linear) {
         Some(GeometryType::Point) => FgbType::Point,
         Some(GeometryType::LineString) => FgbType::LineString,
         Some(GeometryType::Polygon) => FgbType::Polygon,
@@ -1081,7 +1322,7 @@ fn geometry_type(kind: Option<GeometryType>) -> FgbType {
         Some(GeometryType::MultiLineString) => FgbType::MultiLineString,
         Some(GeometryType::MultiPolygon) => FgbType::MultiPolygon,
         Some(GeometryType::GeometryCollection) => FgbType::GeometryCollection,
-        None => FgbType::Unknown,
+        _ => FgbType::Unknown,
     }
 }
 
@@ -1126,20 +1367,15 @@ fn write_property(out: &mut Vec<u8>, i: u16, v: &FieldValue, t: ColumnType) {
 }
 
 fn fgb_type(g: &Geometry) -> FgbType {
-    match g {
-        Geometry::Point(_) => FgbType::Point,
-        Geometry::LineString(_) => FgbType::LineString,
-        Geometry::Polygon { .. } => FgbType::Polygon,
-        Geometry::MultiPoint(_) => FgbType::MultiPoint,
-        Geometry::MultiLineString(_) => FgbType::MultiLineString,
-        Geometry::MultiPolygon(_) => FgbType::MultiPolygon,
-        Geometry::GeometryCollection(_) => FgbType::GeometryCollection,
-    }
+    geometry_type(Some(g.geom_type()))
 }
 
 /// Builds a geometry table. `typed` stores the type in the geometry (layers of mixed types and
 /// collection parts).
 fn build_geometry<'a>(fbb: &mut FlatBufferBuilder<'a>, g: &Geometry, typed: bool, dims: (bool, bool)) -> WIPOffset<FgbGeometry<'a>> {
+    if g.is_curved() {
+        return build_geometry(fbb, &g.to_linear(), typed, dims);
+    }
     let mut coords = GeometryBuffer::default();
     let mut parts = Vec::new();
     match g {
@@ -1164,6 +1400,11 @@ fn build_geometry<'a>(fbb: &mut FlatBufferBuilder<'a>, g: &Geometry, typed: bool
                 parts.push(build_geometry(fbb, part, true, dims));
             }
         }
+        Geometry::CircularString(_)
+        | Geometry::CompoundCurve(_)
+        | Geometry::CurvePolygon { .. }
+        | Geometry::MultiCurve(_)
+        | Geometry::MultiSurface(_) => unreachable!("linearized above"),
     }
     coords.build(fbb, if typed { fgb_type(g) } else { FgbType::Unknown }, &parts)
 }
@@ -1428,6 +1669,72 @@ mod tests {
 
     #[cfg(remote)]
     #[test]
+    fn extent_share_is_the_covered_part_of_the_extent() {
+        let extent = Some([0.0, 0.0, 10.0, 20.0]);
+        assert_eq!(extent_share(extent, (2.0, 0.0, 7.0, 20.0)), 0.5);
+        assert_eq!(extent_share(extent, (-5.0, -5.0, 50.0, 50.0)), 1.0);
+        assert_eq!(extent_share(extent, (11.0, 0.0, 12.0, 20.0)), 0.0);
+        assert_eq!(extent_share(extent, (7.0, 20.0, 2.0, 0.0)), 0.5, "corners in any order");
+        assert_eq!(extent_share(None, (0.0, 0.0, 1.0, 1.0)), 1.0);
+        // A file of points on one line has no width there.
+        assert_eq!(extent_share(Some([5.0, 0.0, 5.0, 10.0]), (4.0, 0.0, 6.0, 5.0)), 0.5);
+        assert_eq!(extent_share(Some([5.0, 0.0, 5.0, 10.0]), (6.0, 0.0, 7.0, 5.0)), 0.0);
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn bounded_index_probe_stops_early_on_dense_cluster_with_outlier() {
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+        struct CountingCursor {
+            inner: Cursor<Vec<u8>>,
+            bytes_read: u64,
+        }
+        impl Read for CountingCursor {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read += n as u64;
+                Ok(n)
+            }
+        }
+        impl Seek for CountingCursor {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let mut layer = Layer::new("cluster");
+        // 10,000 points clustered at (0, 0) plus one distant outlier so extent_share is tiny.
+        for i in 0..10_000u64 {
+            layer.push(Feature { fid: i, geometry: Some(Geometry::point(0.0, 0.0)), attributes: vec![] });
+        }
+        layer.push(Feature { fid: 10_000, geometry: Some(Geometry::point(1_000_000.0, 1_000_000.0)), attributes: vec![] });
+        let bytes = to_bytes(&layer).unwrap();
+        let file_len = bytes.len() as u64;
+        let mut cursor = Cursor::new(bytes.clone());
+        let prepared = PreparedIndex::open(&mut cursor, file_len).unwrap();
+        let data_len = file_len.saturating_sub(prepared.info.header_size.saturating_add(prepared.info.index_size));
+        assert!(extent_share(prepared.info.extent, (-1.0, -1.0, 1.0, 1.0)) < 1e-6);
+
+        let no_prefetch = |_: &[(u64, u64)]| -> Result<()> { Ok(()) };
+        let mut small = CountingCursor { inner: Cursor::new(bytes.clone()), bytes_read: 0 };
+        let fits_small = index_fits_within(&mut small, &prepared, file_len, data_len, (-1.0, -1.0, 1.0, 1.0), 1024, &no_prefetch).unwrap();
+        assert!(!fits_small, "10,000 features must exceed a 1 KiB limit");
+        // Early exit stops after the first bounded leaf chunk instead of reading the entire ~400 KiB leaf level.
+        assert!(
+            small.bytes_read < prepared.info.index_size,
+            "probe read {} bytes of {}-byte index instead of stopping early",
+            small.bytes_read,
+            prepared.info.index_size
+        );
+
+        let mut generous = CountingCursor { inner: Cursor::new(bytes), bytes_read: 0 };
+        let fits_large =
+            index_fits_within(&mut generous, &prepared, file_len, data_len, (-1.0, -1.0, 1.0, 1.0), INDEX_READ_BYTES, &no_prefetch)
+                .unwrap();
+        assert!(fits_large, "10,000 points fit well under 16 MiB");
+    }
+
+    #[cfg(remote)]
+    #[test]
     fn remote_flatgeobuf_reports_declared_z_without_features() {
         // The file is downloaded once; its header declares Z, and no feature can show it.
         let bytes = empty_dimension_fixture(true, false);
@@ -1503,18 +1810,21 @@ mod tests {
         assert_eq!(schema.layers[0].geometry_fields[0].geometry_type, "GeometryZ");
     }
 
+    // Without the GDAL backend: a build with it may route the open through GDAL.
     #[cfg(all(remote, not(feature = "gdal")))]
     #[test]
-    fn remote_flatgeobuf_without_extension_keeps_the_general_route() {
-        // Known limit: a remote FlatGeobuf is recognised by its URL's file name extension. Without
-        // one, the download is named without an extension and no driver recognises it, for schema
-        // export as for open_vector.
-        let (base, _) = crate::http::test_server(empty_dimension_fixture(true, false));
+    fn remote_flatgeobuf_without_extension_reports_declared_z() {
+        // A remote FlatGeobuf named for no driver is recognised by its first bytes: it opens, and
+        // its schema is exported, as when its name ends in `.fgb`.
+        let bytes = empty_dimension_fixture(true, false);
+        let (base, named) = crate::http::test_server(bytes.clone());
+        crate::open_vector(&format!("{base}/empty.fgb"), &Default::default()).unwrap();
+        let (base, unnamed) = crate::http::test_server(bytes);
         let url = format!("{base}/layer?format=fgb");
-        let opened = crate::open_vector(&url, &Default::default()).unwrap_err().to_string();
-        let exported = crate::ops::vector_schema::export_schema_path(&url, &[]).unwrap_err().to_string();
-        assert!(exported.contains("format not recognized"), "{exported}");
-        assert!(opened.contains("format not recognized"), "{opened}");
+        crate::open_vector(&url, &Default::default()).unwrap();
+        let schema = crate::ops::vector_schema::export_schema_path(&url, &[]).unwrap();
+        assert_eq!(schema.layers[0].geometry_fields[0].geometry_type, "PointZ");
+        assert!(!named.lock().unwrap().is_empty() && !unnamed.lock().unwrap().is_empty());
     }
 
     #[cfg(remote)]
@@ -1534,6 +1844,42 @@ mod tests {
             },
         );
         assert!(requests.lock().unwrap().is_empty(), "the refused file was requested");
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn feature_service_urls_are_not_sniffed_as_flatgeobuf() {
+        // A feature service's request is left to its service driver whatever its file name: no
+        // request is made to look at its first bytes.
+        let (base, requests) = crate::http::test_server(empty_dimension_fixture(true, false));
+        for url in [
+            format!("{base}/FeatureServer/0/query?f=json"),
+            format!("{base}/wfs?service=WFS&request=GetFeature&typeName=x"),
+            format!("OAPIF:{base}/collections/x"),
+        ] {
+            assert!(read_remote(&url, (0.0, 0.0, 1.0, 1.0)).unwrap().is_none(), "{url}");
+        }
+        assert!(requests.lock().unwrap().is_empty(), "{:?}", requests.lock().unwrap());
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn unnamed_remote_flatgeobuf_honours_the_asset_read_policy_before_its_first_bytes() {
+        // Under a remote STAC document, a cross-origin file read with ambient credentials is refused
+        // before any request, whether its name says FlatGeobuf or not.
+        let (base, requests) = crate::http::test_server(empty_dimension_fixture(true, false));
+        crate::config::with_options(
+            &[("GDAL_HTTP_HEADERS", "Authorization: Bearer test-token"), ("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")],
+            || {
+                let _scope = crate::stac::AssetReadPolicy::for_tests("https://example.invalid/item.json", false).enter().unwrap();
+                for url in [format!("{base}/empty"), format!("{base}/empty?sig=a")] {
+                    assert!(!crate::stream::remote_flatgeobuf(&url, &Default::default()), "{url}");
+                    let opened = crate::open_vector(&url, &Default::default()).unwrap_err().to_string();
+                    assert!(opened.contains("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS"), "{opened}");
+                }
+            },
+        );
+        assert!(requests.lock().unwrap().is_empty(), "the refused file was requested: {:?}", requests.lock().unwrap());
     }
 
     #[cfg(remote)]
@@ -1808,6 +2154,34 @@ mod tests {
         }
     }
 
+    #[cfg(remote)]
+    #[test]
+    fn remote_open_without_bbox_reads_every_feature_without_the_index() {
+        // Reading a URL's features in order needs none of its spatial index: the download leaves it
+        // out, and the layer is the one a local read gives.
+        for index in [true, false] {
+            let bytes = grid(index);
+            let size = bytes.len();
+            let index_size = read_header(&mut std::io::Cursor::new(&bytes), size as u64).unwrap().0.index_size as usize;
+            assert_eq!(index_size > 0, index);
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("grid.fgb");
+            std::fs::write(&local, &bytes).unwrap();
+            let expected = crate::open_vector(local.to_str().unwrap(), &Default::default()).unwrap();
+            let (base, seen) = crate::http::test_server(bytes);
+            let (remote, declared) = crate::dataset::open_vector_declared(&format!("{base}/grid.fgb"), &Default::default()).unwrap();
+            let (l, r) = (&expected.layers[0], &remote.layers[0]);
+            assert_eq!((r.name.as_str(), r.crs_epsg(), r.features.len()), ("grid", Some(4326), 10_000));
+            assert_eq!(declared, [Some((false, false))]);
+            assert_eq!(format!("{:?} {:?} {:?}", r.schema, r.geom_type, r.crs), format!("{:?} {:?} {:?}", l.schema, l.geom_type, l.crs));
+            for (r, l) in r.features.iter().zip(&l.features) {
+                assert_eq!((r.fid, &r.geometry, &r.attributes), (l.fid, &l.geometry, &l.attributes));
+            }
+            let (fetched, _) = fetched(&seen, size);
+            assert!(fetched + index_size <= size + (1 << 17), "index: {index}, fetched {fetched} of {size} bytes, index {index_size}");
+        }
+    }
+
     fn sample() -> Layer {
         let mut l = Layer::new("sample").with_epsg(4326);
         l.add_field(FieldDef::new("name", FieldType::Text));
@@ -1900,5 +2274,25 @@ mod tests {
             layer.features[0].geometry,
             Some(Geometry::polygon(vec![Coord::xyz(0.0, 0.0, 1.0), Coord::xyz(1.0, 1.0, 1.0), Coord::xyz(0.0, 0.0, 0.0)], vec![]))
         );
+    }
+
+    #[test]
+    fn writes_and_reads_back_zm_coordinates() {
+        let mut layer = Layer::new("tracks");
+        layer.geom_type = Some(GeometryType::LineString);
+        layer
+            .add_feature(
+                Some(Geometry::LineString(vec![
+                    Coord { x: 0.0, y: 1.0, z: Some(10.0), m: Some(100.0) },
+                    Coord { x: 2.0, y: 3.0, z: Some(20.0), m: Some(200.0) },
+                ])),
+                &[],
+            )
+            .unwrap();
+        let bytes = to_bytes(&layer).unwrap();
+        let (header, _) = read_header(&mut std::io::Cursor::new(&bytes), bytes.len() as u64).unwrap();
+        assert_eq!((header.has_z, header.has_m), (true, true));
+        let roundtrip = parse(&bytes).unwrap();
+        assert_eq!(roundtrip.features[0].geometry, layer.features[0].geometry);
     }
 }

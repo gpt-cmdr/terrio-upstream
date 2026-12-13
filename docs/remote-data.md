@@ -52,8 +52,8 @@ members of seek-optimized ZIP archives, SOZip, over `/vsizip//vsicurl/`). PMTile
 Zarr stores, JPEG 2000, GRIB, SRTM HGT, STAC tiled assets, COPC and EPT are read in place too
 (below), and WFS (`WFS:`), OGC API Features (`OAPIF:`) and ArcGIS feature-service queries
 (`ESRIJSON`, `ESRIPBF`) are read page by page (see [Formats](formats.md#vectors)). Other formats are downloaded to a temporary
-directory first; a remote shapefile's `.shx`, `.dbf`, `.prj` and `.cpg`
-come with it, except in a bbox read (below).
+directory first; a remote shapefile is read in place (below), and downloaded with its `.shx`,
+`.dbf`, `.prj` and `.cpg` only when it cannot be.
 
 A reader that knows the ranges it will read (a COG window's tiles, a GeoParquet filter's columns,
 PMTiles tiles, FlatGeobuf features) prefetches them: when they fit in the block cache
@@ -97,37 +97,80 @@ at a time; each round of requests asks for at most a quarter of the cache, as a 
 for the table's pages. The overflow pages of rows longer than a page come with the pages holding
 them, a quarter of the cache at a time for longer rows; past a jump in a chain of them, a page,
 then runs twice as long each time it goes on in order. A `-wal` file beside a remote GeoPackage is
-not read. `terrio.open_vector`, `terrio.sql` and a GeoPackage's tiles download the file first.
+not read. `terrio.open_vector` and `terrio.sql` download the file first.
+
+A GeoPackage tile pyramid at a URL (a file name ending in `.gpkg`, a query string aside, or a
+`GPKG:<URL>:<table>` name) opened as a raster, and `terrio info` of one, are read by window and
+overview through the same page reader and block cache. Opening fetches the header and the tables
+the raster is described by (`gpkg_contents`, `gpkg_tile_matrix_set`, `gpkg_tile_matrix`,
+`gpkg_spatial_ref_sys` and the metadata) and the first page of the index on the tiles' keys; a
+window then fetches the index pages that name the tiles it covers and the pages of those tiles
+together (a level of the tiles' b-tree at a time, then their overflow pages), and an overview is
+a lower zoom level read the same way. The values equal the file's on disk. A gridded coverage
+and a tile table without an index of exactly its keys (zoom level, column, row) are still downloaded whole; a `.aux.xml`
+beside the file is not looked for.
 
 A shapefile at a URL or in S3 (a file name ending in `.shp`) read with a bbox (`terrio.open_vector`
 and `terrio.open_stream` with `bbox`, `terrio convert --spat`) is read in place when it has an
 `.shx` and a `.qix` quadtree, as GDAL reads it through `/vsicurl/`. Opening requests the first
-bytes of the `.qix` (a shapefile without one is downloaded as before, after that one request),
+bytes of the `.qix` (a shapefile without one is streamed, below, after that one request),
 then those of the `.shp`, `.shx` and `.dbf` and the whole `.prj` and `.cpg`, in one round. The
 `.qix` nodes the box intersects are then read (a subtree of at most 2 MiB that the search enters
 is fetched whole), the `.shx` entries of the records they list are fetched together, then those
 records of the `.shp` and their `.dbf` rows together, each in as few requests as the files'
 layout allows, in blocks of 8 KiB unless `TERRIO_HTTP_BLOCK_SIZE` (or `CPL_VSIL_CURL_CHUNK_SIZE`)
-sets them. Values, feature ids, `skip` and `max` are those of the local file. The files are
-downloaded as before when the shapefile has no usable `.shx` or `.qix` (missing, malformed, or for
-another number of shapes), when there is no bbox, and, without `max`, when the records and rows
+sets them. Values, feature ids, `skip` and `max` are those of the local file. The `.shp` and `.dbf`
+are streamed instead (below) when the shapefile has no usable `.shx` or `.qix` (missing, malformed,
+or for another number of shapes), when there is no bbox, and, without `max`, when the records and rows
 would cost as much as half of the `.shp` and `.dbf`, counting each request as 16 KiB and the blocks around each
 record (a box over a large share of an unsorted shapefile). `terrio.list_layers` of such a URL
-requests the first bytes of the `.shp` only. The read by range needs the `.shp`, `.shx`, `.dbf`
+requests the first bytes of the `.shp` only, and `terrio info` (and `terrio.info`, without layers or
+open options) the headers of the `.shp`, `.shx` and `.dbf` and the whole `.prj` and `.cpg`, in one
+round, with no `.qix` needed: the feature count is the `.shx`'s and the extent the `.shp` header's,
+as `ogrinfo -so` reports them (see [`info`](cli.md#info)); a type with Z or M values also requests
+its first records. The read by range needs the `.shp`, `.shx`, `.dbf`
 and `.qix` (requested in the case of the `.shp`'s extension: `FOO.SHP` takes `FOO.QIX`), and takes
 the `.prj` and `.cpg` when they are there (a 404 or 403 for either reads as absent, as a download
 does). When any of the four is missing, any other request for a sidecar fails (a 403 or 410 as well
 as a 404 or a 503 for the four, any status but 404 and 403 for the `.prj` and `.cpg`) or any request
-of the read fails, the files are downloaded exactly as for any shapefile, whatever the read had
-fetched.
+of the read fails, the `.shp` and `.dbf` are streamed, whatever the read had fetched.
 
-A FlatGeobuf file at a URL whose file name ends in `.fgb`, converted by `terrio convert` or
-`terrio.convert` to an output written as a stream, is downloaded once without its spatial index
-(its first bytes, then its features in one request) to a temporary file, which the conversion
-reads a chunk of features at a time; `--spat` filters the features as they are read. A library
-read given a spatial filter (`VectorOpenOptions::spatial_filter`) reads the index by range requests
-and fetches only the features found; without a spatial filter, `terrio.open_stream` and
-`terrio.open_vector` of a FlatGeobuf URL download the whole file first.
+A shapefile at a URL not read so, with or without a bbox, is read as GDAL reads one through
+`/vsicurl/` without a `.qix`: after the first bytes of the `.shp`, `.shx` and `.dbf` and the whole
+`.prj` and `.cpg`, in one round, the rest of the `.shp` and of the `.dbf` is requested once each, the
+two at once, and decoded as it arrives, without a copy on disk and without the rest of the `.shx`.
+`terrio.open_stream` holds about 3.5 MiB of each file besides its batches (2.5 MiB of transfer
+queue, a transfer waiting while it is full, and a 1 MiB read buffer); a dropped stream stops each
+transfer when it next hands on 256 KiB. The files are downloaded as before when opening fails: the
+`.shx` or `.dbf` is missing or a request for the first bytes of a file or for a sidecar fails (a
+404 or 403 for the `.prj` or `.cpg` reads as absent). Once the transfers have started, a failure or
+a response cut short fails the read. A bbox read of the whole `.shp` and `.dbf` transfers
+the bytes GDAL does; fetching only the `.dbf` rows of the records in the box would save bytes, but
+their scattered requests cost more than the bytes they save on a fast link.
+
+A FlatGeobuf file at a URL whose file name ends in `.fgb`, or names no format and whose first bytes
+are FlatGeobuf's (an object key without an extension; not a feature service's request),
+converted by `terrio convert` or `terrio.convert` to an output written as a stream, or opened by
+`terrio.open_stream` without a bbox, is downloaded without its spatial index (its first bytes,
+then its features in one request) to a temporary file, which the conversion or the stream reads a
+chunk of features at a time; `--spat` filters the features as they are read. A `convert` of a file
+with an index whose `--spat` rectangle is in the layer's CRS and finds at most 16 MiB of features
+(their sizes in the file, from a search of the index) reads the index by range requests and fetches
+only the features found, as a bbox read does, and holds them in memory; the search's requests are
+served from the cache to that read. The streamed copy is read instead when the file has no index,
+when the filter has a CRS of its own (`--spat-srs`, `--s-srs`), when the reader has a feature
+range, when the search finds more than 16 MiB of features or would read more than 4 MiB of the
+index (or over 65,536 disjoint runs), when the filter's share of the file's extent estimates over
+32 MiB of feature data (not searched), or when a request of the search fails. This applies to `convert`
+only: `terrio.open_stream` and `terrio.open_vector` read through the index with any bbox. A conversion
+downloads it once, and so does a stream without a bbox whose Arrow schema depends on the values
+(a geometry encoding other than WKB, or date fields): the pass that profiles the layer and the
+stream read the same copy. With a bbox, the profile pass reads the file again by range requests. A
+read given a spatial filter
+(`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
+reads the index by range requests and fetches only the features found; without one,
+`terrio.open_vector` of a FlatGeobuf URL downloads it as `open_stream` does, without its index,
+and reads every feature of the copy into memory, the bytes GDAL reads.
 
 A GeoJSON, GeoJSON text sequence or CSV file at a URL (or in S3) whose file name ends in
 `.geojson`, `.geojsonl`, `.geojsons`, `.geojsonseq`, `.csv` or `.tsv` (a query string aside) is
@@ -159,7 +202,8 @@ whatever the number of cores (natively; in WebAssembly, as many as the thread po
 when their chunks would take more than half the memory the process can use, and none more once
 one fails. Reads running at once (threads of a Python program, a tile server) each have their
 own. In a sharded v3 array, a window reads each shard's index, then the inner chunks it needs,
-nearby ones in one range request. Missing chunks read as the fill value. A store is recognized by
+nearby ones in one range request; a window covering every inner chunk of a shard asks for the
+first MiB of the shard together with its index, so that a shard under 1 MiB takes one round. Missing chunks read as the fill value. A store is recognized by
 a path component ending in `.zarr`, or named as GDAL names it: `ZARR:"store"` or `ZARR:"store":/group/array`, the store a URL, an `s3://`, `gs://`
 or `az://` object or a `/vsicurl/`, `/vsis3/`, `/vsigs/` or `/vsiaz/` name. A path may also name
 an array or a group inside the store (`.../S2A_....zarr/measurements/reflectance/r10m/b02`); the
@@ -366,7 +410,7 @@ The GDAL variable is read when the terrio one is not set.
 | `TERRIO_HTTP_USERAGENT` | `GDAL_HTTP_USERAGENT` | `terrio/VERSION` |
 | `TERRIO_HTTP_CAINFO` (additional PEM CA bundle) | `GDAL_HTTP_CAINFO` | none |
 | `TERRIO_HTTP_UNSAFESSL=YES` (do not verify TLS certificates or hostnames; takes precedence over a CA bundle, and its connections and cached bytes never mix with verified ones) | `GDAL_HTTP_UNSAFESSL` | off |
-| `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once; `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL` |
+| `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once; `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL`; unset (or another value), a remote GeoParquet file's runs are not split into pieces (each is one request) while the file's fastest response took 150 ms or more |
 | `TERRIO_HTTP_LOG=YES` (log each request) | `CPL_CURL_VERBOSE` | off |
 | `TERRIO_JSON_MAX_SIZE` (bytes; `K`, `M`, `G` suffixes): the largest JSON document fetched whole | `CPL_JSON_MAX_SIZE` | 100 MB |
 
@@ -505,17 +549,18 @@ none of its misses, so that the next open looks for the store again. A v2 store 
 metadata keeps its misses as any other store, but for its `.zmetadata`, looked for again at each
 open in case the store was being written; an array added later to such a store is found once a
 `.zmetadata` lists it, or after the cache is cleared. An object written or deleted through terrio is
-dropped from the cache, as GDAL does. The region of an S3 bucket that a Zarr store or a STAC object
-learned from a redirect (when `AWS_REGION` names another region, or none) is kept too, as GDAL keeps
-it, and used over `AWS_REGION` by the bucket's stores and STAC objects opened later: they send their
-requests to the regional endpoint from the first, unless `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN` keeps
-their reads on their origin. Single files (GeoTIFF and other range reads) learn a bucket's region
-again at each open. A 403 is kept as missing only for a request that sends no credentials; a failed
-request, and a document whose body is not JSON, are not kept. Documents are not kept under a STAC
-asset read policy, nor when a response came from another origin than the store's URL. Unlike a
-GeoTIFF's cached header, which a later range request to the same URL checks against its validator, a
-store's metadata is never requested again to compare: its chunks are read as they are on the server,
-whatever the cached metadata says, until `clear_http_cache()` runs.
+dropped from the cache, as GDAL does. The region of an S3 bucket learned from a redirect (when
+`AWS_REGION` names another region, or none) is kept too, as GDAL keeps it, until the cache is
+cleared, and used over `AWS_REGION` by the bucket's stores, STAC objects and single files (GeoTIFF
+and other range reads) opened later: they send their requests to the regional endpoint from the
+first, unless `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN` keeps their reads on their origin. A single file of
+a bucket that has moved since is followed to its new region, which is kept instead. A 403 is kept as
+missing only for a request that sends no credentials; a failed request, and a document whose body is
+not JSON, are not kept. Documents are not kept under a STAC asset read policy, nor when a response
+came from another origin than the store's URL. Unlike a GeoTIFF's cached header, which a later range
+request to the same URL checks against its validator, a store's metadata is never requested again to
+compare: its chunks are read as they are on the server, whatever the cached metadata says, until
+`clear_http_cache()` runs.
 
 Bodies fetched whole are capped: a JSON document at `CPL_JSON_MAX_SIZE` (GDAL's 100 MB), a page of
 an object store's listing (remote Zarr groups) at 64 MiB, a STAC signing token response at 64 KiB.
@@ -560,9 +605,20 @@ first: under the default 64 MiB, 16 MiB; under 512 MiB, 128 MiB. A cache size of
 read keeps none of the chunks it covers whole (a later window overlapping such chunks reads them
 again), and a read whose decoded values take more than a quarter of the array's share (or of the
 cache, when smaller) keeps none at all (a decimated read: the values of the window it
-samples): the largest reads, such as that of a whole array, add nothing to the cache. An open
-array's kept chunks are those it read: chunks rewritten in the store meanwhile are read anew by an
-array opened after the change.
+samples): the largest reads, such as that of a whole array, add nothing to the cache. The arrays
+open at once of one array in a local directory (a dataset per thread) share what they keep, and
+that share: a chunk one decoded is placed from memory by the others, and the chunks go with the last
+of them. A chunk is kept with the identity, size and change and modification times of its file
+(its length and modification time elsewhere than on Unix) and placed only while the file has them:
+a chunk rewritten since is read anew by the others, as is a shard's index. An array places the
+chunks it kept itself as it read them, as when it is the only one open. A chunk kept from a file
+whose newest time is less than 2 seconds before the read is not shared: the others read it from the
+file, so that a rewrite of the same size within a tick of the file system's
+clock (a few milliseconds on the common ones, up to 2 seconds on others) cannot leave them a chunk
+served from memory. A file system whose clock differs from the reader's by more than that (a
+network share) weakens the
+guarantee by the difference. Arrays of a store in memory or a remote store keep their own, as
+before.
 
 Lazy GRIB reads keep the bands they decode in the same cache, alongside the decoded chunks of other
 formats and files: they all make room for one another, the least recently used first. A read shares

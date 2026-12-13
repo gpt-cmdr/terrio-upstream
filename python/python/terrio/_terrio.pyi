@@ -29,8 +29,10 @@ __all__ = [
     "__version__",
     "gpkg_repack",
     "gpkg_repack_bytes",
+    "import_interlis_gpkg",
     "Raster",
     "GeoTiffWriter",
+    "Geometry",
     "Layer",
     "VectorDataset",
     "ArrowArray",
@@ -142,6 +144,7 @@ __all__ = [
     "crs_to_proj4",
     "crs_to_proj4_gdal",
     "crs_to_wkt1_strict",
+    "crs_equals",
     "suggested_grid",
     "warped_vrt_type",
     "gcp_transform",
@@ -489,6 +492,45 @@ class Raster:
     def __array__(
         self, dtype: DTypeLike | None = None, copy: bool | None = None
     ) -> NDArray[Any]: ...
+
+@final
+class Geometry:
+    """A single vector geometry (OGC Simple Features and ISO SQL/MM circular-arc curve types)."""
+
+    @staticmethod
+    def from_gml(
+        gml: str,
+        *,
+        swap_coordinates: Literal["auto", "yes", "no"] | str = "auto",
+        invert_axis_order_if_lat_long: bool = True,
+    ) -> Geometry: ...
+    @staticmethod
+    def from_wkb(data: bytes) -> Geometry: ...
+    @staticmethod
+    def from_wkt(wkt: str) -> Geometry: ...
+    def to_gml(
+        self,
+        *,
+        crs: str | None = None,
+        srs_name_format: Literal["short", "ogc_urn", "ogc_url"] | str = "ogc_urn",
+        gml_id: str | None = None,
+        namespace_decl: bool = False,
+        compound_curve: Literal["composite_curve", "curve"] | str = "composite_curve",
+    ) -> str: ...
+    def to_wkb(self) -> bytes: ...
+    def to_wkt(self) -> str: ...
+    def to_linear(self, max_angle_step_deg: float | None = None) -> Geometry: ...
+    def to_curve(self) -> Geometry: ...
+    @property
+    def geometry_type(self) -> str: ...
+    @property
+    def is_curved(self) -> bool: ...
+    @property
+    def is_empty(self) -> bool: ...
+    @property
+    def has_z(self) -> bool: ...
+    @property
+    def bounds(self) -> _Bounds | None: ...
 
 @final
 class Layer:
@@ -1857,6 +1899,7 @@ def crs_to_projjson(crs: str) -> str: ...
 def crs_to_proj4(crs: str) -> str | None: ...
 def crs_to_proj4_gdal(crs: str) -> str | None: ...
 def crs_to_wkt1_strict(crs: str) -> str | None: ...
+def crs_equals(a: str, b: str, ignore_axis_order: bool = False) -> bool: ...
 def crs_projjson(crs: str, database: bool) -> str: ...
 def gcp_transform(
     gcps: Sequence[tuple[float, float, float, float, float]],
@@ -2123,6 +2166,7 @@ def set_geom_type(
     multi: bool = False,
     single: bool = False,
     linear: bool = False,
+    curve: bool = False,
     dim: str | None = None,
     layer_only: bool = False,
     feature_only: bool = False,
@@ -2481,6 +2525,11 @@ def blend(
 
 def gpkg_repack(path: str | os.PathLike[str]) -> dict[str, Any]: ...
 def gpkg_repack_bytes(data: bytes) -> bytes: ...
+def import_interlis_gpkg(
+    src: str | os.PathLike[str], dst: str | os.PathLike[str], *, epsg: int | None = None
+) -> dict[str, Any]:
+    """Import an INTERLIS 2.3 (XTF) file as a GeoPackage with Related Tables relations."""
+
 def mosaic_multidim(
     sources: Sequence[MultidimDataset | str | os.PathLike[str] | bytes | dict[str, bytes]],
     dst: str | os.PathLike[str] | None = None,
@@ -3016,7 +3065,12 @@ def unpack_emit_band_mask(packed: NDArray[np.uint8], out_bands: int = 285) -> ND
 def build_emit_quality_mask(
     mask: NDArray[np.float32], quality_bands: Sequence[int]
 ) -> NDArray[np.bool_]:
-    """Build a boolean quality mask from an EMIT L2A mask cube."""
+    """Build a boolean quality mask from an EMIT L2A mask cube.
+
+    Flags a pixel (``True``) when any selected band is strictly positive (``> 0.0``); fill values
+    (such as ``-9999.0`` or ``NaN``) neither set nor clear other selected flags,
+    and pixels whose selected bands are all ``0.0`` or fill return ``False``.
+    """
     ...
 @final
 class NetcdfWriter:

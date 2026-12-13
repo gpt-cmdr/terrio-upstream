@@ -18,11 +18,11 @@ use crate::crs::SpatialRef;
 use crate::formats::{RasterDriver, VectorDriver, extension};
 use crate::ops::vector_schema::OgrType;
 use crate::raster::Raster;
+use crate::vector::Layer;
 use crate::vfs;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
-use wbvector::Layer;
 
 /// A raster dataset read into memory.
 #[derive(Debug, Clone)]
@@ -166,7 +166,150 @@ impl Geolocation {
     }
 }
 
+/// Unified metadata carrier for a [`RasterDataset`]'s band/domain/GCP/palette properties.
+///
+/// Centralizes per-band nodata, band metadata, color tables, metadata domains, GCPs,
+/// and complex-band layout so operations derive and apply output metadata explicitly
+/// rather than rebuilding fields piecemeal. Every field stored here is written back by
+/// [`RasterProfile::apply_to`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RasterProfile {
+    /// Per-band nodata values in band order (empty when shared nodata applies).
+    pub(crate) band_nodata: Vec<Option<f64>>,
+    /// Per-band descriptive metadata (description, metadata items, color interpretation, color table).
+    pub(crate) band_metadata: Vec<BandMetadata>,
+    /// Ground control points in the raster CRS.
+    pub(crate) gcps: Vec<Gcp>,
+    /// Whether the raster stores complex bands as real/imaginary pairs.
+    pub(crate) complex: bool,
+    /// Non-default metadata domains (such as per-band `IMAGE_STRUCTURE/NBITS`).
+    pub(crate) metadata_domains: Vec<MetadataDomain>,
+    /// Band 1 RGBA color table entries from index 0.
+    pub(crate) color_table: Vec<[u8; 4]>,
+}
+
+impl RasterProfile {
+    /// Derives metadata for a 1-based band subset `bands` (such as `translate -b`).
+    ///
+    /// Renumbers per-band nodata, band metadata, color tables, and per-band
+    /// `IMAGE_STRUCTURE/NBITS` (dropping unrelated source domains), preserving the invariant
+    /// that band 1's color table lives in [`Self::color_table`] and bands 2+ live in
+    /// [`BandMetadata::color_table`], and clears `complex` because band selection can split
+    /// real/imaginary pairs.
+    pub(crate) fn derive_for_band_subset(&self, bands: &[usize]) -> Self {
+        let band_nodata = if self.band_nodata.is_empty() {
+            Vec::new()
+        } else {
+            bands.iter().map(|&b| b.checked_sub(1).and_then(|i| self.band_nodata.get(i).copied().flatten())).collect()
+        };
+        let mut band_metadata = if self.band_metadata.is_empty() {
+            Vec::new()
+        } else {
+            bands.iter().map(|&b| b.checked_sub(1).and_then(|i| self.band_metadata.get(i).cloned()).unwrap_or_default()).collect()
+        };
+        let src_table = |src_band: usize| -> Vec<[u8; 4]> {
+            if src_band == 1 {
+                self.color_table.clone()
+            } else {
+                src_band.checked_sub(1).and_then(|i| self.band_metadata.get(i)).map(|m| m.color_table.clone()).unwrap_or_default()
+            }
+        };
+        let mut color_table = Vec::new();
+        for (out_idx, &src_band) in bands.iter().enumerate() {
+            let table = src_table(src_band);
+            if out_idx == 0 {
+                color_table = table;
+                if let Some(first) = band_metadata.first_mut() {
+                    first.color_table.clear();
+                }
+            } else if !table.is_empty() {
+                if band_metadata.len() <= out_idx {
+                    band_metadata.resize_with(out_idx + 1, BandMetadata::default);
+                }
+                band_metadata[out_idx].color_table = table;
+            } else if let Some(md) = band_metadata.get_mut(out_idx) {
+                md.color_table.clear();
+            }
+        }
+        let metadata_domains = selected_nbits(&self.metadata_domains, bands);
+        Self { band_nodata, band_metadata, gcps: self.gcps.clone(), complex: false, metadata_domains, color_table }
+    }
+
+    /// Derives metadata for a 1-based real/imaginary band subset of a complex dataset.
+    ///
+    /// Preserves `complex = true` only when `out_type` is a valid complex component type
+    /// (`I16`, `I32`, `F32`, or `F64`) and `bands` consists exclusively of contiguous
+    /// `(2k - 1, 2k)` real/imaginary pairs; maps each complex pair (or individual selected
+    /// component when split) back to its source complex band's metadata, and retains only
+    /// matching per-band `IMAGE_STRUCTURE/NBITS` entries.
+    pub(crate) fn derive_for_complex_subset(&self, bands: &[usize], out_type: crate::raster::DataType) -> Self {
+        let complex = matches!(
+            out_type,
+            crate::raster::DataType::I16 | crate::raster::DataType::I32 | crate::raster::DataType::F32 | crate::raster::DataType::F64
+        ) && bands.len().is_multiple_of(2)
+            && bands.as_chunks::<2>().0.iter().all(|pair| pair[0] % 2 == 1 && pair[1] == pair[0] + 1);
+        let band_metadata = if complex {
+            bands.as_chunks::<2>().0.iter().map(|pair| self.band_metadata.get((pair[0] - 1) / 2).cloned().unwrap_or_default()).collect()
+        } else {
+            bands.iter().map(|&b| self.band_metadata.get((b - 1) / 2).cloned().unwrap_or_default()).collect()
+        };
+        let metadata_domains = selected_nbits(&self.metadata_domains, bands);
+        Self {
+            band_nodata: self.band_nodata.clone(),
+            band_metadata,
+            gcps: self.gcps.clone(),
+            complex,
+            metadata_domains,
+            color_table: self.color_table.clone(),
+        }
+    }
+
+    /// Strips stale `STATISTICS_*` items from per-band metadata.
+    pub(crate) fn strip_band_statistics(&mut self) {
+        strip_band_statistics(&mut self.band_metadata);
+    }
+
+    /// Clears band color tables and converts `Palette` band color interpretations to `Gray`.
+    pub(crate) fn clear_color_tables(&mut self) {
+        self.color_table.clear();
+        for band in &mut self.band_metadata {
+            band.color_table.clear();
+            if band.color_interp.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("Palette")) {
+                band.color_interp = Some("Gray".into());
+            }
+        }
+    }
+
+    /// Applies derived band/domain/GCP/color-table metadata onto an output [`RasterDataset`].
+    pub(crate) fn apply_to(self, ds: &mut RasterDataset) {
+        ds.complex = self.complex;
+        ds.band_metadata = self.band_metadata;
+        ds.color_table = self.color_table;
+        ds.metadata_domains = self.metadata_domains;
+        ds.gcps = self.gcps;
+        ds.band_nodata = self.band_nodata;
+    }
+}
+
+fn strip_band_statistics(bands: &mut [BandMetadata]) {
+    for b in bands {
+        b.items.retain(|(k, _)| !k.starts_with("STATISTICS_"));
+    }
+}
+
 impl RasterDataset {
+    /// Extracts this dataset's band/domain/GCP/palette metadata into a [`RasterProfile`].
+    pub(crate) fn profile(&self) -> RasterProfile {
+        RasterProfile {
+            band_nodata: self.band_nodata.clone(),
+            band_metadata: self.band_metadata.clone(),
+            gcps: self.gcps.clone(),
+            complex: self.complex,
+            metadata_domains: self.metadata_domains.clone(),
+            color_table: self.color_table.clone(),
+        }
+    }
+
     /// A band's declared stored width, from IMAGE_STRUCTURE (band from zero; GDAL 3.13.3).
     pub(crate) fn band_sample_bits(&self, band: usize) -> Option<u16> {
         self.metadata_domains
@@ -280,12 +423,25 @@ impl RasterDataset {
         self.affine.unwrap_or_else(|| geo_transform(&self.raster))
     }
 
+    /// Marks `options` for writing this raster to `path` without a geotransform when its source
+    /// reported none ([`geotransform_present`](Self::geotransform_present) `Some(false)`), as
+    /// [`crate::LazyRaster::keep_unreferenced`] does for a raster read by window.
+    pub fn keep_unreferenced(&self, options: &mut RasterWriteOptions, path: &str) {
+        crate::drivers::common::keep_unreferenced(options, path, self.geotransform_present != Some(false));
+    }
+
     /// The nodata value of a band, numbered from one.
     pub fn band_nodata(&self, band: usize) -> Option<f64> {
         if band == 0 || band > self.raster.bands {
             return None;
         }
         self.band_nodata.get(band - 1).copied().unwrap_or_else(|| self.nodata())
+    }
+
+    /// Effective per-band nodata for each band when `band_nodata` is non-empty, resolving omitted
+    /// trailing entries via [`Self::band_nodata`].
+    pub(crate) fn resolved_band_nodata(&self) -> Vec<Option<f64>> {
+        if self.band_nodata.is_empty() { Vec::new() } else { (1..=self.raster.bands).map(|b| self.band_nodata(b)).collect() }
     }
 
     /// The color interpretation of a one-based band, as GDAL names it.
@@ -365,7 +521,7 @@ pub struct VectorDataset {
     /// `RealList`, `StringList` or `IntegerList` of the `Boolean` subtype, and GML properties
     /// that GDAL's GML reader types so (declared with `maxOccurs` other than 1 in the `.xsd`, or
     /// repeated in a feature without one). Their values are JSON arrays of that type
-    /// ([`wbvector::FieldType::Json`] text, null for a null list): 32-bit or 64-bit integers,
+    /// ([`crate::vector::FieldType::Json`] text, null for a null list): 32-bit or 64-bit integers,
     /// booleans, reals or strings, converted as GDAL converts them (a GeoJSON scalar to a list of
     /// one, a null element to 0; GML text as C's `atoi`, `atoll` and `CPLAtof` read it). Other
     /// fields of JSON text, and the lists of other formats, are not listed. Read a field's type
@@ -793,6 +949,22 @@ pub(crate) fn naming_resolved_dataset(e: Error, path: &str, local: &vfs::LocalPa
     naming_dataset_copy(e, path, local.as_str(), local.temporary_directory().and_then(Path::to_str))
 }
 
+/// `e`, an error of the remote file at `path` read in place, naming it without its query. A
+/// failed request a reader passed on as an I/O error is the request's error again (its message
+/// names the file without its query), as a download gives it.
+pub(crate) fn naming_remote_dataset(e: Error, path: &str) -> Error {
+    match e {
+        Error::Io(io) if crate::error::is_http_io(&io) => match io.into_inner().map(|inner| inner.downcast::<Error>()) {
+            Some(Ok(error)) => *error,
+            _ => Error::Http(format!(
+                "a request for '{}' failed",
+                crate::vsi::redact_diagnostic_location(path.trim().split(['?', '#']).next().unwrap_or(path))
+            )),
+        },
+        e => naming_dataset_copy(e, path, path, None),
+    }
+}
+
 fn naming_dataset_copy(e: Error, path: &str, local: &str, directory: Option<&str>) -> Error {
     let loc = vfs::Location::parse(path);
     if loc.is_local() {
@@ -849,7 +1021,7 @@ pub(crate) fn typed_field(lists: Option<&BTreeMap<String, OgrType>>, layer: &Lay
         .schema
         .fields()
         .get(i)
-        .filter(|f| f.field_type == wbvector::FieldType::Json)
+        .filter(|f| f.field_type == crate::vector::FieldType::Json)
         .and_then(|f| lists?.get(&f.name).copied())
         .unwrap_or_else(|| crate::ops::vector_schema::ogr_type(layer, i))
 }
@@ -1198,6 +1370,24 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
         let layers = select_layers(vec![layer], shown, options)?;
         return Ok(finish_vector(layers, shown, VectorDriver::Shapefile));
     }
+    // Any other remote shapefile is read as its `.shp` and `.dbf` arrive, as GDAL 3.13.3 reads one
+    // without a `.qix`, rather than from a download of its files.
+    #[cfg(remote)]
+    if let Some(reader) = crate::stream::open_remote_shapefile(path, options, 65536)? {
+        let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
+        return Ok(finish_vector(vec![reader.read_all()?], shown, VectorDriver::Shapefile));
+    }
+    // Any other read of a remote FlatGeobuf (without a bbox, or an unindexed file whose bbox read
+    // above returned `None`) needs every feature, not its spatial index, which the download leaves
+    // out (see `stream::flatgeobuf_copy`). The download's parse of the header is not the open's:
+    // the read of the copy declares the layer's Z and M.
+    #[cfg(all(remote, feature = "flatgeobuf"))]
+    let local = if !crate::stream::feature_service(path) && crate::drivers::vector::flatgeobuf::is_remote(path) {
+        crate::drivers::vector::flatgeobuf::with_declared_dims(|| crate::stream::flatgeobuf_copy(path)).0?
+    } else {
+        vfs::resolve(path)?
+    };
+    #[cfg(not(all(remote, feature = "flatgeobuf")))]
     let local = vfs::resolve(path)?;
     match open_local(local.as_str(), options).map_err(|e| naming_resolved_dataset(e, path, &local))? {
         Dataset::Vector(v) => {
@@ -1630,22 +1820,28 @@ fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
             crate::formats::check_driver_allowed(VectorDriver::KMZ.name(), path, crate::formats::Kind::Vector)?;
             read_vector_local(path, VectorDriver::KMZ, options).map(Dataset::Vector)
         }
-        Err(raster_err) => match wbvector::VectorFormat::detect(path) {
-            Ok(format) => {
+        Err(raster_err) => match detect_fallback_vector_driver(path) {
+            Some((driver, resolved_path)) => {
                 // Found by its content (an XML element anywhere in its first 4 KiB, a SQLite
                 // database as a GeoPackage...): read only if the driver of that format is allowed.
-                let driver = VectorDriver::ALL.iter().find(|d| d.to_wb().as_ref() == Some(&format)).copied();
-                if let Err(refused) =
-                    crate::formats::check_driver_allowed(driver.map_or("unknown", |d| d.name()), path, crate::formats::Kind::Vector)
-                {
+                if let Err(refused) = crate::formats::check_driver_allowed(driver.name(), path, crate::formats::Kind::Vector) {
                     return Err(reader_error.unwrap_or(refused));
                 }
-                match wbvector::read(path) {
-                    Ok(layer) => wbvector_dataset(layer, path, options, driver.unwrap_or(VectorDriver::GeoJSON)),
-                    Err(e) => Err(reader_error.unwrap_or_else(|| e.into())),
+                let result = if driver == VectorDriver::GML && reader_error.is_some() {
+                    crate::drivers::vector::gml::read_permissive_fallback(&resolved_path).and_then(|layers| {
+                        let mut layers = select_layers(layers, &resolved_path, options)?;
+                        layers.iter_mut().for_each(|l| options.keep_range(l));
+                        Ok(VectorDataset::new(layers, VectorDriver::GML))
+                    })
+                } else {
+                    read_vector_local(&resolved_path, driver, options)
+                };
+                match result {
+                    Ok(ds) => Ok(Dataset::Vector(ds)),
+                    Err(e) => Err(reader_error.unwrap_or(e)),
                 }
             }
-            Err(_) => Err(reader_error.unwrap_or_else(|| unrecognized_local_format_error(path, &raster_err, false))),
+            None => Err(reader_error.unwrap_or_else(|| unrecognized_local_format_error(path, &raster_err, false))),
         },
     }
 }
@@ -1657,16 +1853,83 @@ fn unrecognized_local_format_error(path: &str, raster_err: &Error, with_fallback
     let message = raster_err.to_string();
     let already_named = message.contains(&format!("'{shown}': format not recognized"));
     Error::Unsupported(match (with_fallback_hint, already_named) {
-        (true, true) => format!("{message}; TERRIO_WBVECTOR_FALLBACK=YES lets wbvector detect it"),
-        (true, false) => format!("'{shown}': format not recognized ({message}; TERRIO_WBVECTOR_FALLBACK=YES lets wbvector detect it)"),
+        (true, true) => format!("{message}; TERRIO_WBVECTOR_FALLBACK=YES enables content-based vector fallback detection"),
+        (true, false) => format!(
+            "'{shown}': format not recognized ({message}; TERRIO_WBVECTOR_FALLBACK=YES enables content-based vector fallback detection)"
+        ),
         (false, true) => message,
         (false, false) => format!("'{shown}': format not recognized ({message})"),
     })
 }
 
-/// The dataset of a layer read by the `wbvector` fallback: the range of features `options` asks
+/// Sniffs a local file with an unrecognized extension for the vector formats that
+/// `TERRIO_WBVECTOR_FALLBACK=YES` detects by content (FlatGeobuf, GeoPackage/SQLite, Shapefile,
+/// KML, GPX, GML, MapInfo MIF, GeoJSON, TopoJSON, or an extensionless shapefile base path).
+fn detect_fallback_vector_driver(path: &str) -> Option<(VectorDriver, String)> {
+    use std::io::Read;
+    let p = Path::new(path);
+    if p.extension().is_none() {
+        let shp = p.with_extension("shp");
+        if shp.exists() {
+            return Some((VectorDriver::Shapefile, shp.to_string_lossy().into_owned()));
+        }
+    }
+    if !p.is_file() {
+        return None;
+    }
+    let mut f = std::fs::File::open(p).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    if buf.len() >= 8 && buf[..3] == *b"fgb" && buf[4..7] == *b"fgb" {
+        return Some((VectorDriver::FlatGeobuf, path.to_string()));
+    }
+    if buf.starts_with(b"SQLite format 3\0") {
+        return Some((VectorDriver::GPKG, path.to_string()));
+    }
+    if buf.len() >= 4 && buf[..4] == [0x00, 0x00, 0x27, 0x0A] {
+        return Some((VectorDriver::Shapefile, path.to_string()));
+    }
+    let txt = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+    if txt.contains("<kml") {
+        return Some((VectorDriver::KML, path.to_string()));
+    }
+    if txt.contains("<gpx") {
+        return Some((VectorDriver::GPX, path.to_string()));
+    }
+    if txt.contains("<gml") || txt.contains("opengis.net/gml") {
+        return Some((VectorDriver::GML, path.to_string()));
+    }
+    let trimmed = txt.trim_start();
+    if trimmed.starts_with("version") && (trimmed.contains("columns") || trimmed.contains("\ndata")) {
+        return Some((VectorDriver::MapInfo, path.to_string()));
+    }
+    if trimmed.starts_with('{') && trimmed.contains("\"type\"") {
+        if trimmed.contains("\"topology\"") {
+            return Some((VectorDriver::TopoJSON, path.to_string()));
+        }
+        const GEOJSON_TYPES: &[&str] = &[
+            "\"featurecollection\"",
+            "\"feature\"",
+            "\"point\"",
+            "\"linestring\"",
+            "\"polygon\"",
+            "\"multipoint\"",
+            "\"multilinestring\"",
+            "\"multipolygon\"",
+            "\"geometrycollection\"",
+        ];
+        if GEOJSON_TYPES.iter().any(|t| trimmed.contains(t)) {
+            return Some((VectorDriver::GeoJSON, path.to_string()));
+        }
+    }
+    None
+}
+
+/// The dataset of a layer read by the optional fallback: the range of features `options` asks
 /// for (`skip_features`, `max_features`), as a driver's read keeps it, and the driver of the format
 /// the fallback found.
+#[cfg(test)]
 fn wbvector_dataset(mut layer: Layer, path: &str, options: &VectorOpenOptions, driver: VectorDriver) -> Result<Dataset> {
     // The optional reader does not assign GeoJSON's default. Keep its established behavior
     // here, without overwriting an explicit null CRS returned by the native JSON readers.
@@ -1844,9 +2107,7 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
     let mut layers = if let Some(layers) = native {
         select_layers(layers, path, options)?
     } else {
-        let format = driver.to_wb().ok_or_else(|| Error::Unsupported(format!("the {} driver cannot read", driver.name())))?;
-        let layer = format.read(path)?;
-        select_layers(vec![layer], path, options)?
+        return Err(Error::Unsupported(format!("the {} driver cannot read", driver.name())));
     };
     // Shapefile reads apply their range directly; other drivers keep the range here.
     if driver != VectorDriver::Shapefile {
@@ -1951,13 +2212,15 @@ pub struct RasterWriteOptions {
     pub compression: Option<String>,
     /// Write GeoTIFF tiles of this size (COG tiles default to 512).
     pub tile_size: Option<u32>,
-    /// Force BigTIFF.
+    /// Force BigTIFF (GeoTIFF and COG), whatever the `BIGTIFF` creation option says: the same as
+    /// `BIGTIFF=YES` (see [`RasterWriteOptions::bigtiff_policy`]).
     pub bigtiff: bool,
     /// Format-specific creation options, as GDAL names them (`KEY`, `VALUE`): Zarr
     /// `FORMAT=ZARR_V2|ZARR_V3`, `COMPRESS=NONE|GZIP|ZSTD` (and `ZLIB`, alias `DEFLATE`, in v2);
     /// netCDF `FORMAT=NC|NC2|NC5`; GeoTIFF `TILED=YES`,
     /// `BLOCKXSIZE`, `BLOCKYSIZE`, `INTERLEAVE=PIXEL|BAND`, `PHOTOMETRIC=MINISBLACK|RGB|PALETTE`,
-    /// `ALPHA=YES`, `BIGTIFF=YES`, `COMPRESS`, and terrio's `GEOREFERENCED=NO` (no geotransform).
+    /// `ALPHA=YES`, `BIGTIFF=YES|NO|IF_NEEDED|IF_SAFER` ([`BigTiffPolicy`]), `COMPRESS`, and
+    /// terrio's `GEOREFERENCED=NO` (no geotransform).
     pub creation_options: Vec<(String, String)>,
     /// Descriptive metadata of each band (GeoTIFF: written to the `GDAL_METADATA` tag).
     pub band_metadata: Vec<BandMetadata>,
@@ -2016,6 +2279,83 @@ pub struct RasterWriteOptions {
     /// from 64 to 4096), of 128 otherwise, and the blocks set how its kernels round. Set by
     /// [`crate::LazyRaster::write`].
     pub source_block_size: Option<(usize, usize)>,
+}
+
+/// Whether a GeoTIFF or COG is written as a BigTIFF: GDAL's `BIGTIFF` creation option, which
+/// [`RasterWriteOptions::bigtiff_policy`] reads.
+///
+/// GDAL (3.13) decides from the image's uncompressed size, the bands' samples of its padded
+/// tiles (or of its rows, in strips), and terrio makes the same choice. terrio also writes a
+/// BigTIFF where a classic TIFF would not hold the file: with [`BigTiffPolicy::IfNeeded`] or
+/// [`BigTiffPolicy::IfSafer`] when its compressed size is known (an in-memory raster or a COG) or
+/// estimated to exceed 4 GiB, where GDAL writes a classic TIFF and fails once it does. Rows
+/// written as they come are estimated before they are: compressed, a quarter more than the
+/// samples; uncompressed, the padded chunks and a quarter of the mask's, if it has one; both with
+/// the chunks' offsets and byte counts.
+///
+/// Given `BIGTIFF` more than once, the last value counts, as for terrio's other creation options
+/// (GDAL takes the first).
+///
+/// ```
+/// use terrio::BigTiffPolicy;
+///
+/// assert_eq!("if_safer".parse::<BigTiffPolicy>()?, BigTiffPolicy::IfSafer);
+/// assert_eq!(BigTiffPolicy::default().to_string(), "IF_NEEDED");
+/// # Ok::<(), terrio::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum BigTiffPolicy {
+    /// `IF_NEEDED`, the default: a BigTIFF when an uncompressed image exceeds 4.2 GB
+    /// (4,200,000,000 bytes), or the file would exceed 4 GiB.
+    #[default]
+    IfNeeded,
+    /// `IF_SAFER`: a BigTIFF when the uncompressed image, compressed or not, exceeds 2 GB
+    /// (2,000,000,000 bytes), or the file would exceed 4 GiB.
+    IfSafer,
+    /// `YES` (or `TRUE`, `ON`, `1`): always a BigTIFF.
+    Yes,
+    /// `NO` (or `FALSE`, `OFF`, `0`): always a classic TIFF. Writing fails, as in GDAL, before any
+    /// pixel is written when an uncompressed image exceeds 4.2 GB, and otherwise once the file
+    /// would exceed 4 GiB.
+    No,
+}
+
+impl BigTiffPolicy {
+    /// The policy of a `BIGTIFF` value, case-insensitive; `None` for other values (which GDAL
+    /// warns about and reads as `YES`, unless they mean no).
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_uppercase().as_str() {
+            "IF_NEEDED" => Self::IfNeeded,
+            "IF_SAFER" => Self::IfSafer,
+            "YES" | "TRUE" | "ON" | "1" => Self::Yes,
+            "NO" | "FALSE" | "OFF" | "0" => Self::No,
+            _ => return None,
+        })
+    }
+
+    /// The option's value, as GDAL names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IfNeeded => "IF_NEEDED",
+            Self::IfSafer => "IF_SAFER",
+            Self::Yes => "YES",
+            Self::No => "NO",
+        }
+    }
+}
+
+impl std::str::FromStr for BigTiffPolicy {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s).ok_or_else(|| Error::InvalidArgument(format!("invalid BIGTIFF '{s}' (YES, NO, IF_NEEDED or IF_SAFER)")))
+    }
+}
+
+impl std::fmt::Display for BigTiffPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// A ground control point: a pixel position and its georeferenced coordinates, as GDAL's
@@ -2118,7 +2458,8 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
     let pam = needs_nodata_pam(ds) && matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
     let tag = if matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog)) { tiff_nodata(ds) } else { ds.nodata() };
     let values = if ds.band_nodata.is_empty() { vec![ds.nodata(); ds.raster.bands] } else { ds.band_nodata.clone() };
-    write_raster_with_nodata(&ds.raster, tag, &ds.band_nodata, ds.complex, path, &options, Some(&values))?;
+    let resolved_band_nodata = ds.resolved_band_nodata();
+    write_raster_with_nodata(&ds.raster, tag, &resolved_band_nodata, ds.complex, path, &options, Some(&values))?;
     if matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog)) {
         let mut aux = std::ffi::OsString::from(path);
         aux.push(".aux.xml");
@@ -2260,7 +2601,8 @@ fn write_raster_with_nodata(
                 }
                 return crate::gdal_backend::write_raster_gt(raster, nodata, complex, options.geo_transform, path, &d, &co);
             }
-            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{path}': give it explicitly")));
+            let shown = vfs::shown_local_path(path);
+            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{shown}': give it explicitly")));
         }
     };
     driver.ensure_built()?;
@@ -2300,6 +2642,7 @@ fn write_raster_with_nodata(
         }
         // Complex bands as complex samples, as GDAL writes CInt16... CFloat64 GeoTIFFs.
         opts.complex = complex;
+        opts.band_nodata = band_nodata.to_vec();
         opts.sparse_unless_sidecar_differs(path, sidecar, raster.bands / if complex { 2 } else { 1 }, raster.data_type);
         return crate::drivers::gtiff_write::write(raster, path, &opts);
     }
@@ -2415,6 +2758,10 @@ pub struct VectorWriteOptions {
     pub geojson: crate::drivers::vector::geojson::GeoJsonOptions,
     /// How to write vector tiles (PMTiles, MBTiles, MVT): zoom levels, buffer, simplification.
     pub tiles: crate::tiles::TileWriteOptions,
+    /// How to write GeoParquet files: the compression and the row group size.
+    pub parquet: crate::drivers::vector::parquet_options::ParquetOptions,
+    /// How to write GML 3.2 files: `srsName` format and `CompoundCurve` encoding.
+    pub gml: crate::GmlWriteOptions,
     /// How to write KMZ archives: the files, such as icon images, packed with the documents.
     pub kmz: crate::drivers::vector::kml::KmzOptions,
     /// How to write XLSX workbooks: the geometry columns, a macro-enabled workbook.
@@ -2433,7 +2780,10 @@ impl VectorWriteOptions {
     /// names, XLSX [`XlsxOptions::set_creation`]'s, GeoPackage `FID` (the primary key column,
     /// [`fid_column`](Self::fid_column)), and other formats CSV's
     /// ([`CsvOptions::set_creation`]: `GEOMETRY` and `SEPARATOR`) and GeoJSON's
-    /// ([`GeoJsonOptions::set`]). Returns `false` for other names.
+    /// ([`GeoJsonOptions::set`]). GeoParquet takes `COMPRESSION` (`NONE`, `SNAPPY`, `GZIP`,
+    /// `BROTLI`, `ZSTD` with the `libzstd` feature, `LZ4_RAW`, `LZ4_HADOOP`), `COMPRESSION_LEVEL`
+    /// and `ROW_GROUP_SIZE` (`ParquetOptions`), and, like other formats, accepts and ignores
+    /// CSV's and GeoJSON's names. Returns `false` for other names.
     ///
     /// [`TileWriteOptions::set`]: crate::tiles::TileWriteOptions::set
     /// [`XlsxOptions::set_creation`]: crate::drivers::vector::xlsx_options::XlsxOptions::set_creation
@@ -2456,6 +2806,12 @@ impl VectorWriteOptions {
                 }
                 self.fid_column = Some(value.to_string());
                 Ok(true)
+            }
+            Some(VectorDriver::Parquet) => {
+                Ok(self.parquet.set(key, value)? || self.csv.set_creation(key, value)? || self.geojson.set(key, value)?)
+            }
+            Some(VectorDriver::GML) => {
+                Ok(self.gml.set(key, value)? || self.csv.set_creation(key, value)? || self.geojson.set(key, value)?)
             }
             _ => Ok(self.csv.set_creation(key, value)? || self.geojson.set(key, value)?),
         }
@@ -2486,12 +2842,16 @@ impl VectorWriteOptions {
         let mut set = self.clone();
         for (key, value) in options {
             let key = key.as_ref();
-            if !names.insert(key.to_ascii_uppercase()) {
+            if !names.insert(key.trim().to_ascii_uppercase()) {
                 return Err(Error::InvalidArgument(format!("duplicate layer creation option '{key}' (names are case-insensitive)")));
             }
             if !set.set_creation_option(path, key, value.as_ref())? {
                 return Err(Error::InvalidArgument(format!("unknown layer creation option '{key}'")));
             }
+        }
+        // A level suits the codec whatever the order the options came in.
+        if set.driver.or_else(|| VectorDriver::for_extension(path)) == Some(VectorDriver::Parquet) {
+            set.parquet.check()?;
         }
         *self = set;
         Ok(())
@@ -2523,7 +2883,8 @@ pub fn write_vector(layers: &[Layer], path: &str, options: &VectorWriteOptions) 
                 ensure_vector_options_apply(options, None)?;
                 return crate::gdal_backend::write_vector(layers, path, &d, &[], &[]);
             }
-            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{path}': give it explicitly")));
+            let shown = vfs::shown_local_path(path);
+            return Err(Error::InvalidArgument(format!("cannot tell the output format of '{shown}': give it explicitly")));
         }
     };
     ensure_vector_options_apply(options, Some(driver))?;
@@ -2585,8 +2946,7 @@ pub fn write_vector(layers: &[Layer], path: &str, options: &VectorWriteOptions) 
         }
         (d, [layer]) => {
             if !crate::drivers::vector::write(layer, path, d, options)? {
-                let format = d.to_wb().ok_or_else(|| Error::Unsupported(format!("the {} driver cannot write", d.name())))?;
-                wbvector::write(layer, path, format)?;
+                return Err(Error::Unsupported(format!("the {} driver cannot write", d.name())));
             }
             Ok(())
         }
@@ -2611,6 +2971,12 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     if options.fid_column.is_some() && driver != Some(VectorDriver::GPKG) {
         return Err(Error::InvalidArgument("the FID layer creation option applies to GPKG output".into()));
     }
+    if options.parquet != Default::default() && driver != Some(VectorDriver::Parquet) {
+        return Err(Error::InvalidArgument("the Parquet write options apply to Parquet output".into()));
+    }
+    if options.gml != Default::default() && driver != Some(VectorDriver::GML) {
+        return Err(Error::InvalidArgument("the GML write options apply to GML output".into()));
+    }
     let xlsx = &options.xlsx;
     if (xlsx.geometry != crate::CsvGeometry::None || xlsx.macro_enabled || xlsx.has_layout()) && driver != Some(VectorDriver::XLSX) {
         return Err(Error::InvalidArgument("the XLSX write options apply to XLSX output".into()));
@@ -2624,14 +2990,46 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     Err(Error::InvalidArgument("kmz_resources applies to KMZ output".into()))
 }
 
+/// Refuses an output that is not a local file, named as [`vfs::shown_local_path`] shows a name: a
+/// location without its userinfo, query and fragment.
 pub(crate) fn ensure_writable_location(path: &str) -> Result<()> {
     if !vfs::Location::parse(path).is_local() {
-        return Err(Error::Unsupported(format!("cannot write to '{path}': only local outputs are supported")));
+        let shown = vfs::shown_local_path(path);
+        return Err(Error::Unsupported(format!("cannot write to '{shown}': only local outputs are supported")));
     }
     Ok(())
 }
 
 impl RasterWriteOptions {
+    /// Whether a GeoTIFF or COG is written as a BigTIFF: [`BigTiffPolicy::Yes`] when
+    /// [`RasterWriteOptions::bigtiff`] is set, otherwise the last `BIGTIFF` creation option
+    /// (names are case-insensitive), and [`BigTiffPolicy::IfNeeded`] without one.
+    ///
+    /// # Errors
+    /// When the `BIGTIFF` value is not one of GDAL's (`YES`, `NO`, `IF_NEEDED`, `IF_SAFER`).
+    ///
+    /// ```
+    /// use terrio::{BigTiffPolicy, RasterWriteOptions};
+    ///
+    /// let options =
+    ///     RasterWriteOptions { creation_options: vec![("BIGTIFF".into(), "IF_SAFER".into())], ..Default::default() };
+    /// assert_eq!(options.bigtiff_policy()?, BigTiffPolicy::IfSafer);
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
+    pub fn bigtiff_policy(&self) -> Result<BigTiffPolicy> {
+        let from_option = self
+            .creation_options
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("BIGTIFF"))
+            .map(|(_, v)| v.parse::<BigTiffPolicy>())
+            .transpose()?;
+        if self.bigtiff {
+            return Ok(BigTiffPolicy::Yes);
+        }
+        Ok(from_option.unwrap_or(BigTiffPolicy::IfNeeded))
+    }
+
     /// Selects a compatible inherited unsigned TIFF width (GDAL 3.13.3 NBITS).
     /// Returns `None` for inconsistent/missing source widths, an explicit NBITS override,
     /// incompatible output options, or nodata outside the stored domain. With uncompressed
@@ -3051,6 +3449,28 @@ mod tests {
         let repeated = csv.set_creation_options("points.csv", [("SEPARATOR", "TAB"), ("separator", "PIPE")]).unwrap_err();
         assert_eq!(csv.csv.separator, Some(b';'), "a refused set leaves the options as they were");
         assert!(repeated.to_string().contains("duplicate layer creation option 'separator'"), "{repeated}");
+        let mut parquet = VectorWriteOptions::default();
+        parquet
+            .set_creation_options("out.parquet", [("COMPRESSION_LEVEL", "5"), ("COMPRESSION", "gzip"), ("ROW_GROUP_SIZE", "1000")])
+            .unwrap();
+        assert_eq!(parquet.parquet.row_group_size, 1000);
+        assert!(parquet.set_creation_options("out.parquet", [("COMPRESSION_LEVEL", "5"), ("COMPRESSION", "SNAPPY")]).is_err());
+        assert!(parquet.set_creation_options("out.parquet", [("ROW_GROUP_SIZE", "0")]).is_err());
+        assert!(parquet.set_creation_options("out.parquet", [("COMPRESSION", "BOGUS")]).is_err());
+        // Other formats' names are accepted and ignored on a GeoParquet output, as on any other.
+        parquet.set_creation_options("out.parquet", [("RFC7946", "YES"), ("SEPARATOR", "TAB"), ("ROW_GROUP_SIZE", "7")]).unwrap();
+        assert_eq!(parquet.parquet.row_group_size, 7);
+        assert!(parquet.set_creation_options("out.parquet", [("NO_SUCH_OPTION", "1")]).is_err());
+        let mut gml = VectorWriteOptions::default();
+        gml.set_creation_options("out.gml", [("SRSNAME_FORMAT", "SHORT"), ("COMPOUND_CURVE", "CURVE")]).unwrap();
+        assert_eq!(gml.gml.srs_name_format, crate::GmlSrsNameFormat::Short);
+        assert_eq!(gml.gml.compound_curve, crate::GmlCompoundCurve::Curve);
+        gml.set_creation_options("out.gml", [("RFC7946", "YES"), ("COMPOUND_CURVE", "COMPOSITE_CURVE")]).unwrap();
+        assert_eq!(gml.gml.compound_curve, crate::GmlCompoundCurve::CompositeCurve);
+        assert!(gml.set_creation_options("out.gml", [("COMPOUND_CURVE", "BOGUS")]).is_err());
+        assert!(gml.set_creation_options("out.gml", [("SRSNAME_FORMAT", "BOGUS")]).is_err());
+        assert!(csv.set_creation_options("points.csv", [("COMPOUND_CURVE", "CURVE")]).is_err());
+        assert!(csv.set_creation_options("points.csv", [("ROW_GROUP_SIZE", "10")]).is_err());
         // CSV's open options do nothing on a write: they are not layer creation options.
         let open_only = csv.set_creation_options("points.csv", [("X_POSSIBLE_NAMES", "lon")]).unwrap_err();
         assert!(open_only.to_string().contains("unknown layer creation option 'X_POSSIBLE_NAMES'"), "{open_only}");
@@ -3080,6 +3500,117 @@ mod tests {
             assert!(matches!(error, crate::Error::InvalidArgument(_)), "{name}: {error}");
             assert!(error.to_string().contains("unknown compression"), "{name}: {error}");
             assert!(!path.exists(), "{name}: no file is published");
+        }
+    }
+
+    /// The errors of writers name their output as `vfs::shown_local_path` shows it: a location
+    /// without its userinfo, query and fragment, and a local name, `?` included, as given. These
+    /// are the refusal of an output that is not local, an output whose format the name does not
+    /// tell (a query hides its extension), and a point cloud file that cannot be created.
+    #[test]
+    fn write_errors_name_outputs_without_their_credentials() {
+        let raster = crate::raster::Raster::from_data_native(
+            crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: crate::raster::DataType::U8, ..Default::default() },
+            crate::raster::RasterData::U8(vec![0; 4]),
+        )
+        .unwrap();
+        let dataset = super::RasterDataset::new(raster.clone(), false);
+        let layer = crate::Layer::new("layer");
+        let layers = std::slice::from_ref(&layer);
+        let dir = tempfile::tempdir().unwrap();
+        let local = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let mut errors: Vec<(String, String, crate::Error)> = Vec::new();
+        let mut check = |entry: &str, name: &str, shown: &str, result: crate::Result<()>| {
+            errors.push((format!("{entry}('{name}')"), shown.to_string(), result.expect_err(entry)));
+        };
+        // Outputs that are not local, which are refused, and names whose query hides the extension:
+        // names terrio reads as local paths, and the names of in-memory writes.
+        let literal = local("cut.tif?token=literal");
+        for (name, shown) in [
+            ("https://example.com/out.tif?sig=FAKE-TOKEN", "https://example.com/out.tif?<redacted>"),
+            ("https://user:FAKE-TOKEN@example.com/out.tif", "https://example.com/out.tif"),
+            ("/vsis3/bucket/out.tif?X-Amz-Signature=FAKE-TOKEN", "/vsis3/bucket/out.tif?<redacted>"),
+            ("gcs://bucket/out.tif?X-Goog-Signature=FAKE-TOKEN", "gcs://bucket/out.tif?<redacted>"),
+            (literal.as_str(), literal.as_str()),
+        ] {
+            check("write_raster", name, shown, super::write_raster(&raster, name, &Default::default()));
+        }
+        for (name, shown) in [
+            ("https://example.com/out.tif?sig=FAKE-TOKEN", "https://example.com/out.tif?<redacted>"),
+            ("/vsis3/bucket/out.tif?X-Amz-Signature=FAKE-TOKEN", "/vsis3/bucket/out.tif?<redacted>"),
+            (literal.as_str(), literal.as_str()),
+        ] {
+            check("write_raster_bytes", name, shown, crate::memory::write_raster_bytes(&dataset, name, &Default::default()).map(drop));
+        }
+        for (name, shown) in [
+            ("https://example.com/out.geojson?sig=FAKE-TOKEN", "https://example.com/out.geojson?<redacted>"),
+            ("gcs://bucket/out.geojson?X-Goog-Signature=FAKE-TOKEN", "gcs://bucket/out.geojson?<redacted>"),
+        ] {
+            check("write_vector", name, shown, super::write_vector(layers, name, &Default::default()));
+            check("write_vector_bytes", name, shown, crate::memory::write_vector_bytes(layers, name, &Default::default()).map(drop));
+            let writer = crate::stream::FeatureWriter::create(name, &layer, None, &Default::default());
+            check("FeatureWriter::create", name, shown, writer.map(drop));
+        }
+        #[cfg(feature = "pointcloud")]
+        {
+            use crate::pointcloud::{self, ConvertOptions, Dimension, PointCloud, PointWriteOptions, PointWriter, Values};
+            let xyz = ["x", "y", "z"].map(|axis| Dimension::new(axis, Values::F64(vec![0.0])));
+            let cloud = PointCloud::new(xyz.into(), Default::default());
+            let ftp = "ftp://user:FAKE-TOKEN@example.com/missing/out.las";
+            let literal = local("missing/cut?token=literal.las");
+            for (name, shown) in [
+                ("https://example.com/out.las?sig=FAKE-TOKEN", "https://example.com/out.las?<redacted>"),
+                ("gcs://bucket/out.las?X-Goog-Signature=FAKE-TOKEN", "gcs://bucket/out.las?<redacted>"),
+                // A local path, whose directory does not exist: the file cannot be created.
+                (ftp, "ftp://example.com/missing/out.las"),
+                (literal.as_str(), literal.as_str()),
+            ] {
+                check("write_points", name, shown, pointcloud::write_points(&cloud, name, &PointWriteOptions::default()));
+                check("PointWriter::create", name, shown, PointWriter::create(name, &cloud, &PointWriteOptions::default()).map(drop));
+            }
+            let append = ConvertOptions { append: true, ..Default::default() };
+            let las = "gcs://bucket/out.las?X-Goog-Signature=FAKE-TOKEN";
+            check("convert(append)", las, "gcs://bucket/out.las?<redacted>", pointcloud::convert("in.las", las, &append));
+            let tif = "gcs://bucket/out.tif?X-Goog-Signature=FAKE-TOKEN";
+            check("convert", tif, "gcs://bucket/out.tif?<redacted>", pointcloud::convert("in.las", tif, &Default::default()));
+            let ept = "https://example.com/ept.json?sig=FAKE-TOKEN";
+            check("append_points", ept, "https://example.com/ept.json?<redacted>", pointcloud::append_points(ept, &[], &append));
+            let bounded = PointWriteOptions { ept_bounds: Some([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), ..Default::default() };
+            let _ = crate::warnings::take();
+            check("write_points(ept_bounds)", ftp, "ftp://example.com/missing/out.las", pointcloud::write_points(&cloud, ftp, &bounded));
+            let warning = "'ftp://example.com/missing/out.las': the EPT bounds apply to EPT datasets only, and are ignored";
+            assert_eq!(crate::warnings::take(), [warning]);
+            let local_zip_ept = "ept:///vsizip/{/tmp/a.zip}/cut?token=literal/ept.json";
+            check(
+                "EptReader::open(local zip)",
+                local_zip_ept,
+                "/vsizip/{/tmp/a.zip}/cut?token=literal/ept.json",
+                pointcloud::ept::EptReader::open(local_zip_ept).map(drop),
+            );
+            let remote_zip_ept = "ept:///vsizip/{https://user:FAKE-TOKEN@example.com/a.zip?sig=FAKE-TOKEN}/cut?token=literal/ept.json";
+            check(
+                "EptReader::open(remote zip)",
+                remote_zip_ept,
+                "/vsizip/{https://example.com/a.zip?<redacted>",
+                pointcloud::ept::EptReader::open(remote_zip_ept).map(drop),
+            );
+            let local_zip_out = "/vsizip/{/tmp/a.zip}/cut?token=literal.out";
+            check("convert(local zip)", local_zip_out, local_zip_out, pointcloud::convert("in.las", local_zip_out, &Default::default()));
+            check("convert(append, local zip)", local_zip_out, local_zip_out, pointcloud::convert("in.las", local_zip_out, &append));
+        }
+        #[cfg(feature = "gdal")]
+        {
+            let ftp_gdb = "ftp://user:FAKE-TOKEN@example.com/missing/out.gdb";
+            check(
+                "write_vector(gdal)",
+                ftp_gdb,
+                "ftp://example.com/missing/out.gdb",
+                super::write_vector(layers, ftp_gdb, &Default::default()),
+            );
+        }
+        for (call, shown, error) in errors {
+            let message = error.to_string();
+            assert!(message.contains(&format!("'{shown}'")) && !message.contains("FAKE-TOKEN"), "{call}: {message}");
         }
     }
 
@@ -3136,7 +3667,7 @@ mod tests {
     #[test]
     fn optional_geojson_reader_retains_its_default_crs() {
         use super::{Dataset, VectorDriver, wbvector_dataset};
-        let layer = wbvector::geojson::parse_str(r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let layer = crate::Layer::new("layer");
         assert!(layer.crs_epsg().is_none());
         let Dataset::Vector(dataset) = wbvector_dataset(layer, "points.geojson", &Default::default(), VectorDriver::GeoJSON).unwrap()
         else {
@@ -3684,6 +4215,53 @@ mod tests {
             }
         }
     }
+
+    /// Catches the format readers that word their own error about the file they open (JPEG 2000,
+    /// netCDF, HDF5, Arc/Info grid, SRTM tile, Zarr store), and the errors of a subdataset name
+    /// wrapping a location, repeating the credentials of a name written as a location that terrio
+    /// reads as a local path; and a local file name, `?` included, named other than as given.
+    #[cfg(all(unix, not(feature = "gdal"), feature = "jp2", feature = "netcdf-hdf5", feature = "zarr"))]
+    #[test]
+    fn reader_errors_name_unread_locations_without_their_credentials() {
+        let locations = [
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.jp2", "ftp://127.0.0.1/dem.jp2"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.nc", "ftp://127.0.0.1/dem.nc"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.h5", "ftp://127.0.0.1/dem.h5"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.adf", "ftp://127.0.0.1/dem.adf"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.hgt", "ftp://127.0.0.1/dem.hgt"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.zarr", "ftp://127.0.0.1/dem.zarr"),
+            ("ftp://127.0.0.1/dem.jp2#sig=FAKE-TOKEN", "ftp://127.0.0.1/dem.jp2#<redacted>"),
+            ("NETCDF:\"gcs://bucket/dem.nc?X-Goog-Signature=FAKE-TOKEN\":elevation", "gcs://bucket/dem.nc?<redacted>"),
+            ("NETCDF:\"gcs://bucket/dem.nc#sig=FAKE-TOKEN\":elevation", "gcs://bucket/dem.nc#<redacted>"),
+            ("HDF5:\"ftp://user:FAKE-TOKEN@127.0.0.1/dem.h5\"://elevation", "ftp://127.0.0.1/dem.h5"),
+            ("ZARR:\"gcs://bucket/dem.zarr?X-Goog-Signature=FAKE-TOKEN\"", "gcs://bucket/dem.zarr?<redacted>"),
+            (
+                "ZARR:\"/vsizip/https://user:FAKE-TOKEN@127.0.0.1/a.zip?sig=FAKE-TOKEN/dem.zarr\"",
+                "/vsizip/https://127.0.0.1/a.zip?<redacted>",
+            ),
+            ("GTIFF_DIR:1:/vsis3_streaming/bucket/dem.tif?X-Amz-Signature=FAKE-TOKEN", "/vsis3_streaming/bucket/dem.tif?<redacted>"),
+        ];
+        let local_query = ["jp2", "nc", "h5", "adf", "hgt", "zarr"].map(|ext| format!("cut?token=literal.{ext}"));
+        let local_fragment = ["jp2", "nc", "h5", "adf", "hgt", "zarr"].map(|ext| format!("cut#sig=literal.{ext}"));
+        let local = local_query.iter().chain(local_fragment.iter()).map(|name| (name.as_str(), name.as_str()));
+        let wrapped = [
+            ("NETCDF:\"cut?token=literal.nc\":elevation", "cut?token=literal.nc"),
+            ("NETCDF:\"cut#sig=literal.nc\":elevation", "cut#sig=literal.nc"),
+        ];
+        for (name, shown) in locations.into_iter().chain(local).chain(wrapped) {
+            let errors = [
+                ("open", crate::open(name).err()),
+                ("open_raster", crate::open_raster(name).err()),
+                ("open_raster_lazy", crate::open_raster_lazy(name).err()),
+                ("open_vector", crate::open_vector(name, &crate::VectorOpenOptions::default()).err()),
+                ("info_path", crate::info::info_path(name, &crate::info::InfoOptions::default()).err()),
+            ];
+            for (entry, error) in errors {
+                let error = error.unwrap_or_else(|| panic!("{entry}('{name}') succeeded")).to_string();
+                assert!(error.contains(shown) && !error.contains("FAKE-TOKEN"), "{entry}('{name}'): {error}");
+            }
+        }
+    }
 }
 
 /// The allow-lists and the vector and tile formats terrio finds by their content or by a file
@@ -3821,8 +4399,8 @@ mod content_allow_list_tests {
         for (path, bytes) in [(&payload, &stored), (&xml, &stored), (&deflated_xml, &deflated), (&bare, &stored)] {
             std::fs::write(path, bytes).unwrap();
         }
-        let mut beside = Layer::new("places").with_geom_type(wbvector::GeometryType::Point).with_epsg(4326);
-        beside.add_feature(Some(wbvector::Geometry::point(5.0, 6.0)), &[]).unwrap();
+        let mut beside = Layer::new("places").with_geom_type(crate::vector::GeometryType::Point).with_epsg(4326);
+        beside.add_feature(Some(crate::vector::Geometry::point(5.0, 6.0)), &[]).unwrap();
         write_vector(&[beside], dir.path().join("places.shp").to_str().unwrap(), &VectorWriteOptions::default()).unwrap();
         let open_with = |path: &Path, options: &[(&str, &str)]| with(options, || open(path.to_str().unwrap())).map_err(|e| e.to_string());
         let geometries = |v: &VectorDataset| v.layers[0].features.iter().map(|f| f.geometry.clone()).collect::<Vec<_>>();
@@ -3832,7 +4410,7 @@ mod content_allow_list_tests {
         for path in [&payload, &xml, &deflated_xml] {
             let read = open_with(path, &fallback);
             let Ok(Dataset::Vector(v)) = read else { panic!("{path:?} not read as KMZ: {read:?}") };
-            let points = [Some(wbvector::Geometry::point(10.5, 47.25)), Some(wbvector::Geometry::point(11.5, 46.5))];
+            let points = [Some(crate::vector::Geometry::point(10.5, 47.25)), Some(crate::vector::Geometry::point(11.5, 46.5))];
             assert_eq!(geometries(&v), points, "{path:?}");
             assert_eq!((v.layers.len(), v.layers[0].name.as_str(), v.driver), (1, "main", VectorDriver::KMZ), "{path:?}");
         }
@@ -3845,7 +4423,7 @@ mod content_allow_list_tests {
         assert_eq!(listed("KMZ"), Ok(()));
         // The shapefile beside a path without an extension is read instead.
         let Ok(Dataset::Vector(v)) = open_with(&bare, &fallback) else { panic!("the shapefile not read") };
-        assert_eq!(geometries(&v), [Some(wbvector::Geometry::point(5.0, 6.0))]);
+        assert_eq!(geometries(&v), [Some(crate::vector::Geometry::point(5.0, 6.0))]);
     }
 
     /// With `TERRIO_WBVECTOR_FALLBACK=YES`, a KMZ archive named for no driver is read by the KMZ
@@ -3856,11 +4434,14 @@ mod content_allow_list_tests {
     #[test]
     fn the_wbvector_fallback_reads_the_layer_documents_a_kmz_links_to() {
         let layer = |name: &str, points: &[(f64, f64)]| {
-            let mut layer = Layer::new(name).with_geom_type(wbvector::GeometryType::Point).with_epsg(4326);
-            layer.add_field(wbvector::FieldDef::new("name", wbvector::FieldType::Text));
+            let mut layer = Layer::new(name).with_geom_type(crate::vector::GeometryType::Point).with_epsg(4326);
+            layer.add_field(crate::vector::FieldDef::new("name", crate::vector::FieldType::Text));
             for (i, &(x, y)) in points.iter().enumerate() {
                 layer
-                    .add_feature(Some(wbvector::Geometry::point(x, y)), &[("name", wbvector::FieldValue::Text(format!("{name}{i}")))])
+                    .add_feature(
+                        Some(crate::vector::Geometry::point(x, y)),
+                        &[("name", crate::vector::FieldValue::Text(format!("{name}{i}")))],
+                    )
                     .unwrap();
             }
             layer
@@ -4061,5 +4642,121 @@ mod query_allow_list_tests {
         crate::config::pop_scope();
         assert!(result.is_none(), "{:?}", result.map(|r| r.map(|_| ())));
         assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod raster_profile_tests {
+    use super::*;
+    use crate::raster::{DataType, Raster, RasterConfig, RasterData};
+
+    fn sample_dataset() -> RasterDataset {
+        let raster = Raster::from_data_native(
+            RasterConfig { rows: 2, cols: 2, bands: 2, data_type: DataType::U8, nodata: 0.0, ..Default::default() },
+            RasterData::U8(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+        )
+        .unwrap();
+        let mut ds = RasterDataset::with_driver(raster, RasterDriver::GTiff, true);
+        ds.band_nodata = vec![Some(0.0), Some(255.0)];
+        ds.band_metadata = vec![
+            BandMetadata {
+                description: Some("band_one".into()),
+                color_interp: Some("Palette".into()),
+                items: vec![("UNIT".into(), "class".into()), ("STATISTICS_MEAN".into(), "2.5".into())],
+                ..Default::default()
+            },
+            BandMetadata {
+                description: Some("band_two".into()),
+                color_interp: Some("Alpha".into()),
+                items: vec![("STATISTICS_MAXIMUM".into(), "8".into())],
+                ..Default::default()
+            },
+        ];
+        ds.metadata_domains = vec![
+            (None, "IMAGE_STRUCTURE".into(), vec![("COMPRESSION".into(), "DEFLATE".into())]),
+            (Some(0), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "4".into())]),
+            (Some(1), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "6".into())]),
+        ];
+        ds.color_table = vec![[0, 0, 0, 255], [255, 0, 0, 255]];
+        ds
+    }
+
+    #[test]
+    fn band_subset_renumbers_metadata_nodata_nbits_and_palette() {
+        let ds = sample_dataset();
+        let profile = ds.profile();
+
+        let reordered = profile.derive_for_band_subset(&[2, 1]);
+        assert_eq!(reordered.band_nodata, vec![Some(255.0), Some(0.0)]);
+        assert_eq!(reordered.band_metadata[0].description.as_deref(), Some("band_two"));
+        assert_eq!(reordered.band_metadata[1].description.as_deref(), Some("band_one"));
+        assert!(reordered.color_table.is_empty());
+        assert_eq!(reordered.band_metadata[1].color_table, ds.color_table);
+        assert!(reordered.metadata_domains.contains(&(Some(0), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "6".into())])));
+        assert!(reordered.metadata_domains.contains(&(Some(1), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "4".into())])));
+
+        let band1_only = profile.derive_for_band_subset(&[1]);
+        assert_eq!(band1_only.color_table, ds.color_table);
+        assert!(band1_only.band_metadata[0].color_table.is_empty());
+    }
+
+    #[test]
+    fn strip_statistics_clear_palettes_and_apply_to_output_dataset() {
+        let ds = sample_dataset();
+        let mut profile = ds.profile().derive_for_band_subset(&[1, 2]);
+        profile.strip_band_statistics();
+        assert_eq!(profile.band_metadata[0].description.as_deref(), Some("band_one"));
+        assert_eq!(profile.band_metadata[0].items, vec![("UNIT".into(), "class".into())]);
+        assert!(profile.band_metadata[1].items.is_empty());
+
+        profile.clear_color_tables();
+        assert!(profile.color_table.is_empty());
+        assert_eq!(profile.band_metadata[0].color_interp.as_deref(), Some("Gray"));
+
+        let mut target = RasterDataset::with_driver(ds.raster.clone(), RasterDriver::GTiff, true);
+        profile.apply_to(&mut target);
+        assert_eq!(target.band_metadata[0].description.as_deref(), Some("band_one"));
+        assert!(target.color_table.is_empty());
+        assert_eq!(target.band_nodata, vec![Some(0.0), Some(255.0)]);
+    }
+
+    #[test]
+    fn complex_subset_preserves_intact_pairs_and_clears_split_or_retyped() {
+        let mut ds = sample_dataset();
+        ds.complex = true;
+        let profile = ds.profile();
+
+        let intact = profile.derive_for_complex_subset(&[3, 4, 1, 2], DataType::F32);
+        assert!(intact.complex);
+        assert_eq!(intact.band_metadata.len(), 2);
+        assert_eq!(intact.band_metadata[0].description.as_deref(), Some("band_two"));
+        assert_eq!(intact.band_metadata[1].description.as_deref(), Some("band_one"));
+
+        let split = profile.derive_for_complex_subset(&[1, 3], DataType::F32);
+        assert!(!split.complex);
+        assert_eq!(split.band_metadata.len(), 2);
+        assert_eq!(split.band_metadata[0].description.as_deref(), Some("band_one"));
+        assert_eq!(split.band_metadata[1].description.as_deref(), Some("band_two"));
+
+        let retyped = profile.derive_for_complex_subset(&[1, 2], DataType::U8);
+        assert!(!retyped.complex);
+        assert_eq!(retyped.band_metadata.len(), 2);
+        assert_eq!(retyped.band_metadata[0].description.as_deref(), Some("band_one"));
+        assert_eq!(retyped.band_metadata[1].description.as_deref(), Some("band_one"));
+    }
+
+    #[test]
+    fn fallback_sniffer_ignores_plain_json_and_detects_untyped_geojson() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("config.json");
+        std::fs::write(&plain, r#"{"hello":"world","count":42}"#).unwrap();
+        assert_eq!(detect_fallback_vector_driver(plain.to_str().unwrap()), None);
+
+        let untyped = dir.path().join("payload.dat");
+        std::fs::write(&untyped, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        assert_eq!(
+            detect_fallback_vector_driver(untyped.to_str().unwrap()),
+            Some((VectorDriver::GeoJSON, untyped.to_string_lossy().into_owned()))
+        );
     }
 }

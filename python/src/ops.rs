@@ -439,11 +439,11 @@ fn write_netcdf_groups(
 ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
 ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes them
 ///         (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`, GeoJSON
-///         `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`.
+///         `RFC7946`, XLSX `HEADER_STYLE`, GeoParquet `COMPRESSION` or vector tile `MAXZOOM`.
 ///
 /// Raises:
 ///     InvalidArgumentError: If several layers go to a single-layer format, or no writer of
-///         the output takes an option (outputs other than XLSX and vector tiles take the CSV
+///         the output takes an option (outputs other than XLSX, GeoParquet and vector tiles take the CSV
 ///         and GeoJSON names, each for its own format).
 #[pyfunction]
 #[pyo3(signature = (data, path, driver=None, layer_name=None, crs=None, append=false, overwrite=false, *, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]
@@ -465,7 +465,18 @@ fn write_vector(
     options: Option<std::collections::BTreeMap<String, String>>,
 ) -> PyResult<()> {
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
-    let layers = layers_from_object(data, Some(layer_name.unwrap_or(&stem)), crs)?;
+    // A layer, or a dataset of one layer, is written where it is, as a copy of a large one would
+    // double its memory; lists of layers and other data are converted (copied) first.
+    let held = match data.cast::<PyLayer>() {
+        Ok(l) => Some(l.clone().unbind()),
+        Err(_) => data.cast::<PyVectorDataset>().ok().and_then(|ds| ds.borrow().sole_layer(py)),
+    };
+    let layer = held.as_ref().map(|l| l.borrow(py));
+    let resolved = layer.as_ref().map(|l| l.resolved());
+    let layers = match &resolved {
+        Some(_) => Vec::new(),
+        None => layers_from_object(data, Some(layer_name.unwrap_or(&stem)), crs)?,
+    };
     let mut options = layer_write_options(driver, path, options)?;
     options.preserve_declared_geometry_type = preserve_declared_geometry_type;
     options.preserve_fid = preserve_fid;
@@ -473,7 +484,17 @@ fn write_vector(
     options.citygml_version = parse_citygml_version(citygml_version)?;
     options.citygml_lod0_surface = parse_citygml_lod0_surface(citygml_lod0_surface)?;
     let mode = write_mode(append, overwrite)?;
-    crate::with_warnings(py, || terrio::ops::vector_filter::write_vector_with_mode(&layers, path, &options, mode))
+    let to_write = match &resolved {
+        Some(layer) => std::slice::from_ref(&**layer),
+        None => &layers,
+    };
+    let _ = terrio::warnings::take();
+    let written = py.detach_result(|| terrio::ops::vector_filter::write_vector_with_mode(to_write, path, &options, mode)).py();
+    // The layer is released before the warnings are issued: a handler may change it.
+    drop(resolved);
+    drop(layer);
+    let warned = crate::issue_warnings(py, terrio::warnings::take());
+    written.and(warned)
 }
 
 /// Converts a dataset to another format, optionally reprojecting, subsetting and filtering it,
@@ -552,7 +573,7 @@ fn convert(
     compress: Option<String>,
     tile_size: Option<u32>,
     bigtiff: bool,
-    srcwin: Option<(usize, usize, usize, usize)>,
+    srcwin: Option<&Bound<'_, PyAny>>,
     overview: Option<usize>,
     r#where: Option<String>,
     spat: Option<(f64, f64, f64, f64)>,
@@ -594,6 +615,7 @@ fn convert(
     if simplify.is_some() && segmentize.is_some() {
         return Err(invalid("simplify and segmentize cannot be combined"));
     }
+    let srcwin = srcwin.map(|w| crate::raster::parse_window(w, "srcwin")).transpose()?;
     // As ogr2ogr, values that are not positive leave the geometries unchanged.
     let geometry_op = GeometryOp::from_ogr2ogr(simplify, segmentize);
     let transform_options = TransformOptions::from_strict_options(&ct_opt.unwrap_or_default().into_iter().collect::<Vec<_>>()).py()?;
@@ -717,17 +739,15 @@ fn convert(
         }
         let ds = if srcwin.is_some() || overview.is_some() {
             let mut r = terrio::open_raster_lazy(src)?;
-            let window = match srcwin {
-                Some((x, y, w, h)) => Window::new(x, y, w, h),
-                None => {
-                    let (w, h) = match overview {
-                        Some(i) => r.overviews().get(i).copied().ok_or_else(|| {
-                            terrio::Error::InvalidArgument(format!("no overview {i}: the raster has {} overview(s)", r.overviews().len()))
-                        })?,
-                        None => (r.width(), r.height()),
-                    };
-                    Window::full(w, h)
-                }
+            let (lw, lh) = match overview {
+                Some(i) => r.overviews().get(i).copied().ok_or_else(|| {
+                    terrio::Error::InvalidArgument(format!("no overview {i}: the raster has {} overview(s)", r.overviews().len()))
+                })?,
+                None => (r.width(), r.height()),
+            };
+            let window = match srcwin.as_ref() {
+                Some(w) => w.resolve_window(lw, lh)?,
+                None => Window::full(lw, lh),
             };
             Dataset::Raster(r.read_window(window, &WindowOptions { bands: Vec::new(), overview })?)
         } else {
@@ -759,9 +779,13 @@ fn convert(
                         ..Default::default()
                     };
                     r = terrio::ops::warp::warp(&[&r], &o)?;
-                } else if srcwin.is_none() && overview.is_none() {
-                    // GDAL computes COG overviews in blocks of the source's (square) blocks.
-                    options.source_block_size = terrio::LazyRaster::open_tiff(src).ok().flatten().and_then(|t| t.block_size());
+                } else {
+                    // A source without a geotransform gives an output without one, as the CLI's.
+                    r.keep_unreferenced(&mut options, dst);
+                    if srcwin.is_none() && overview.is_none() {
+                        // GDAL computes COG overviews in blocks of the source's (square) blocks.
+                        options.source_block_size = terrio::LazyRaster::open_tiff(src).ok().flatten().and_then(|t| t.block_size());
+                    }
                 }
                 terrio::write_raster_dataset(&r, dst, &options)
             }

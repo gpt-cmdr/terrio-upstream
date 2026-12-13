@@ -34,13 +34,13 @@ pub struct Args {
     #[arg(long = "t-srs", value_name = "CRS")]
     t_srs: Option<String>,
     /// Compression: GeoTIFF/COG NONE, LZW, DEFLATE, ZSTD, PACKBITS, LERC, LERC_DEFLATE, LERC_ZSTD, JXL, JPEG, WEBP; Zarr NONE, ZLIB (v2),
-    /// GZIP, ZSTD; GeoPackage tiles PNG, JPEG.
+    /// GZIP, ZSTD, BLOSC, LZ4 (v2); GeoPackage tiles PNG, JPEG.
     #[arg(long)]
     compress: Option<String>,
     /// GeoTIFF/COG tile size.
     #[arg(long)]
     tile_size: Option<u32>,
-    /// Write BigTIFF.
+    /// Write BigTIFF, whatever `--co BIGTIFF` says (BIGTIFF=YES).
     #[arg(long)]
     bigtiff: bool,
     /// Convert only this window of a raster: first column, first row, width and height (in the
@@ -70,7 +70,9 @@ pub struct Args {
     /// XLSX: GEOMETRY=AS_XY|AS_WKT|NONE, HEADER_STYLE=BOLD, FREEZE_HEADER=YES, AUTOFILTER=YES,
     /// COLUMN_WIDTH=AUTO|<n>, DATE_FORMAT, DATETIME_FORMAT, CREATION_TIME; GeoJSON: RFC7946=YES,
     /// ID_FIELD, ID_TYPE; GeoPackage: FID, the primary key column (default fid); GeoJSONSeq:
-    /// ID_FIELD, ID_TYPE; vector tiles:
+    /// ID_FIELD, ID_TYPE; GML: SRSNAME_FORMAT=SHORT|OGC_URN|OGC_URL,
+    /// COMPOUND_CURVE=COMPOSITE_CURVE|CURVE; GeoParquet: COMPRESSION=NONE|SNAPPY|GZIP|BROTLI|ZSTD|LZ4_RAW|LZ4_HADOOP (ZSTD
+    /// in builds with the libzstd feature), COMPRESSION_LEVEL, ROW_GROUP_SIZE (default 65536); vector tiles:
     /// MINZOOM, MAXZOOM, EXTENT, BUFFER, SIMPLIFICATION,
     /// SIMPLIFICATION_MAX_ZOOM, MAX_SIZE, MAX_FEATURES, CONF, NAME, DESCRIPTION, TYPE).
     #[arg(long = "lco", value_name = "KEY=VALUE")]
@@ -79,7 +81,7 @@ pub struct Args {
     /// with the GDAL backend only; GDAL drivers also take `--lco` as GDAL defines it.
     #[arg(long = "dsco", value_name = "KEY=VALUE")]
     dataset_options: Vec<String>,
-    /// A raster creation option, as GDAL names it: `KEY=VALUE` (Zarr: FORMAT=ZARR_V2|ZARR_V3;
+    /// A raster creation option, as GDAL names it: `KEY=VALUE` (Zarr: FORMAT=ZARR_V2|ZARR_V3, BLOCKSIZE=Y,X (Band,Y,X with several bands), BLOSC_CNAME, BLOSC_CLEVEL, BLOSC_SHUFFLE, BLOSC_BLOCKSIZE, LZ4_ACCELERATION;
     /// netCDF: FORMAT=NC|NC2|NC5; PMTiles and MBTiles: TILE_FORMAT, RESAMPLING,
     /// ZOOM_LEVEL_STRATEGY, MINZOOM, MAXZOOM, QUALITY, NAME, DESCRIPTION, TYPE).
     #[arg(long = "co", value_name = "KEY=VALUE")]

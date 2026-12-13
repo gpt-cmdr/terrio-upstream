@@ -273,13 +273,15 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | netCDF, HDF5 (`netcdf`, `hdf5`) | classic or netCDF-4 file; contiguous, or chunks of 512 or 256 pixels, of one row, or of 512 pixels spanning the three time steps; DEFLATE with shuffle or none; float32 or int16. `hdf5`: three of the netCDF-4 files named `.h5` | of variable `b` (three 2048 x 2048 time steps as bands): as GeoTIFF's, with one time step (`band`) in place of an overview |
 | JPEG 2000 | reversible 5/3 (lossless) or irreversible 9/7 (`QUALITY=25`), tiles of 512 or 1024 pixels or one tile, 6, 3 or 1 resolution levels, 1 or 3 bands, uint16 or uint8 | as GeoTIFF's; the 8x decimated read decodes a resolution level |
 | GeoTIFF writes (`geotiff-write`) | codec and predictor (none, DEFLATE, LZW and ZSTD with predictor 2 or 3, RGB and YCbCr JPEG), data type, tile size, band or pixel interleave, 1–12 bands | a COG with average overviews, a COG without overviews, a tiled GeoTIFF, the COG with one thread |
-| Zarr writes (`zarr-write`) | codec (none, ZLIB, GZIP, ZSTD), data type, 1 or 12 bands | Zarr v2, Zarr v3, v2 with one thread |
+| Zarr writes (`zarr-write`) | codec (none, ZLIB, GZIP, ZSTD, Blosc with lz4 or zstd and byte or bit shuffle, LZ4), data type, 1 or 12 bands, chunk size (256 or 512) | Zarr v2, Zarr v3, v2 with one thread |
 | GeoParquet writes (`geoparquet-write`) | geometry type (400,000 polygons or lines, 2,000,000 points) | WKB, a covering bbox column, Snappy, row groups of 65,536 rows |
 | FlatGeobuf and GeoPackage writes (`flatgeobuf-write`, `geopackage-write`) | geometry type, as GeoParquet writes | with a spatial index (FlatGeobuf's packed R-tree, GeoPackage's R-tree) |
 | GeoTIFF, real data (`geotiff-real`) | public files: a Sentinel-2 band with nodata, a sparse COG and a COG with a mask band made from it, a big-endian DEM in strips | as GeoTIFF's, and every band's mask |
 | GeoParquet, real data (`geoparquet-real`) | one public file: 737,334 building footprints | as GeoParquet's, on the file's own extent and columns |
 | OpenStreetMap PBF (`osm`) | two public extracts: Liechtenstein (3 MB) and Luxembourg (46 MB) | each of the five layers of GDAL's OSM driver whole, two columns of `lines`, `multipolygons` read eagerly |
 | GeoTIFF larger than a worker's memory (`geotiff-large`) | `u16_deflate_p2`'s terrain tiled 8 × 8: a 32768 × 32768 UInt16 COG (BigTIFF), 2 GiB of pixels, 2.1 GB | as GeoTIFF's, without the whole raster, and a whole-file copy (`translate`), with `--memory-max` |
+| Zarr larger than a worker's memory (`zarr-large`) | `v3_zstd_u16`'s terrain tiled 8 × 8: a 32768 × 32768 UInt16 Zarr v3 array, Zstandard, in chunks of 512 pixels, and in shards of 4096 holding them; 2 GiB of pixels, 1.7 GB each | as Zarr's, without the whole array or a band, and `geotiff-large`'s whole-file copy (`translate`), with `--memory-max` |
+| GeoParquet larger than a worker's memory (`geoparquet-large`) | `poly_wkb_rg64k_zstd_bbox_sorted`'s 400,000 polygons tiled 6 × 6 over 6 × 6 of its extents: 14,400,000 polygons, 1.9 GB | as GeoParquet's bboxes, threads and `where`, returning about as many rows: bboxes of GeoParquet's size (1/60 of the side), `id < 111`; with `--memory-max` |
 
 GDAL or zarr-python writes one fixture per file combination. terrio and GDAL each read every
 fixture in every way, from a local path and over HTTP from a local server that adds a 20 ms
@@ -354,13 +356,15 @@ Each output is deleted after its sample, and the run's output directory when it 
 Zarr writes load a GeoTIFF fixture as GeoTIFF writes do and write it with
 `terrio.write_raster(driver="Zarr", compress=..., options={"FORMAT": ...})` and GDAL's Zarr driver
 (`FORMAT`, `COMPRESS`), each in 256 x 256 chunks, their default; outputs are compared the same way,
-and so are the codecs of the raster array (names and levels), which equal pixels do not show.
+and so are the codecs of the raster array (names, levels and chunk shape), which equal pixels do not show.
 Output sizes are the whole stores', X and Y coordinate arrays and metadata included (GDAL's
 12-band store also holds a PAM sidecar).
 terrio writes ZSTD at level 1, so GDAL is given `ZSTD_LEVEL=1` (its default is 13); ZLIB and GZIP
-are level 6 in both, and ZLIB is Zarr v2 only in both. terrio's Zarr writer also reads its codec
-from `options={"COMPRESS": ...}`, but not GDAL's `*_LEVEL` options. Sharding, Blosc and other chunk
-sizes are not measured: terrio cannot write them.
+are level 6 in both, and ZLIB and LZ4 are Zarr v2 only in both. The Blosc cases (`BLOSC_CNAME`,
+`BLOSC_SHUFFLE`), LZ4 and a 512 x 512 `BLOCKSIZE` are given to both writers as GDAL's creation
+options, and the chunk shape and Blosc parameters are compared with the codecs. Sharding is not
+measured: GDAL 3.13.3 has no creation option to write it. terrio's Blosc chunks are written by its
+own encoders: they decode as GDAL's, with sizes within about 10% of GDAL's.
 GDAL's Zarr writer runs on one thread whatever `GDAL_NUM_THREADS` is, so `v2_threads1` also
 compares terrio on one thread. GDAL 3.13.3 keeps a multi-band array's CRS in a PAM sidecar it does
 not read back: the 12-band reference is compared through a VRT carrying the source's CRS. In Zarr
@@ -805,10 +809,15 @@ other than `id` are not compared. A missing `id`, no `id` field or another CRS m
 `DIFFER`. `/perf-matrix` with no format leaves `vector-ops` out (each buffer sample and its
 comparison take a minute or more): request it by name.
 
-`clip` differs from GDAL in a known way: a line inside the box that crosses itself is split at the
-crossing by GDAL (GEOS's intersection nodes it) and kept whole by terrio. In the author's run the
-105 clipped `id`s (of 105,480 features) that differ were such lines, with the same length as GDAL's
-parts; the harness does not check the length, so the case is labeled `DIFFER` and not ranked.
+`clip` matches GDAL's parts `id` for `id` within 1e-9, relative, on this fixture: in the author's run
+of the case 0 of the 105,480 clipped features differed (`values: exact`), and `terrio.clip_vector`
+against `gdal vector clip` on the 384 self-crossing lines of the fixture and 3,000 others, compared in
+the order of the parts, differed on none. A line that crosses itself is split at the crossing, as GDAL's
+GEOS overlay splits it; terrio's clip splits it likewise, and so does a line that touches itself or the
+box edge at a vertex. It is not a claim of parity on every input. Known differences: where a line ends
+exactly on the box edge from outside, GDAL keeps a lone point in a single-type layer and terrio drops it
+(2 of 36,000 ids of random float lines); and degenerate lines may differ, such as three or more segments
+through one point (the node can land a last bit apart) and collinear overlaps (the order of the pieces).
 `clip_polygons` matches GDAL's parts `id` for `id` after GEOS's normalization (all 104,923 clipped
 `id`s, checked with `terrio vector-clip` against `gdal vector clip`).
 
@@ -1086,7 +1095,13 @@ the process had 32 threads, and with `OMP_NUM_THREADS=1` or `OPENBLAS_NUM_THREAD
 a fresh worker's first window read took 3 ms instead of 3 to 20. With both set to 1 in the run's
 environment, local GeoTIFF reads took the Rust time (x0.98 over 24 cases), the Rust times did not
 change, and GDAL's, whose bindings import NumPy too, fell (terrio over GDAL x1.41 before, x1.26
-after): set them for local timings. In one process, a repeated window read through `terrio.rio`
+after): `run` now sets both to 1 for its workers. A value exported in the environment
+overrides that default. Anyone timing outside `run`, with an ad hoc script, should set
+`OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1` too. The four Zarr Zstandard stores' single
+`window` reads took x1.03 to x2.56 GDAL's time before and x0.58 to x0.81 after, and their whole
+reads x0.81 to x1.44 before and x0.64 to x0.82 after (load 18 to 21, 7 samples; provisional).
+Results from before this change are not comparable with later ones for local multi-thread reads:
+it changes both tools' baselines. In one process, a repeated window read through `terrio.rio`
 or `terrio.open_raster` costs 0.02 to 0.2 ms besides the reader. GeoParquet's `where` took 1.2 to
 2.6 times the Rust time, but the first `pyarrow.table()` of a process imports pandas (about 110 ms
 here); a second `pyarrow.table(terrio.sql(...))` took 57 ms against the Rust read's 68. Whole Zarr
@@ -1211,8 +1226,13 @@ Liechtenstein's 24,070 geometries with their rings in another order or orientati
 normalized), so those cases match by sum and count only. terrio decodes what the layer read needs:
 the nodes for `points`, the nodes and ways for `lines`, and for the other layers all nodes and ways,
 plus their relations. On Luxembourg, in one sample, its `points` read took 0.5 times GDAL's time and
-0.8 times its peak memory, and read the file once; `multipolygons` also reads back the candidate
-areas it spills to a temporary file (95 MB). Not measured: unsorted PBF
+0.8 times its peak memory, and read the file once. The layers built from relations
+(`multilinestrings`, `multipolygons`, `other_relations`) are handed out through `open_stream` as
+their relations are built, not held whole; `multipolygons` also reads back the candidate areas it
+spills to a temporary file (43 MB). On Luxembourg, in five samples, the streamed `multipolygons` read
+peaked at 469-490 MB, against 870 MB for `eager` (`open_vector`), which still holds the layer whole,
+and GDAL's 556 MB. Its first batch comes only after the pass over the nodes and ways (0.4 s of a
+0.9 s read), not from the start of the file. Not measured: unsorted PBF
 files (terrio reads them by another path), OSM XML, LZ4 or Zstandard blobs, and other `osmconf.ini`
 configurations.
 
@@ -1250,6 +1270,9 @@ python scripts/perf_matrix.py run --format geotiff-real --quick
 python scripts/perf_matrix.py run --format geoparquet-real --source s3-public  # from AWS S3, unsigned
 python scripts/perf_matrix.py fixtures --format geotiff-large # 2.1 GB
 python scripts/perf_matrix.py run --format geotiff-large --memory-max 256  # MiB
+python scripts/perf_matrix.py fixtures --format zarr-large   # 3.5 GB
+python scripts/perf_matrix.py fixtures --format geoparquet-large # 1.9 GB, and geoparquet's sources
+python scripts/perf_matrix.py run --format geoparquet-large --memory-max 256
 # `run` prints its results file path; report summarizes one again:
 python scripts/perf_matrix.py report "$HOME/.cache/terrio-bench/matrix/geotiff/results-20261124-120000.jsonl"
 # I/O counts of the COUNT_CASES HTTP reads, terrio alone, against another build:
@@ -1290,9 +1313,10 @@ report prints it with the machine, and it warns when combined files mix limits.
 `--expand-environment=no` where systemd has it; Linux with cgroup v2 and a user systemd
 manager; local runs only, not set up on GitHub's runners). Past the cap the kernel kills the
 worker, reported as `SIGKILL under --memory-max 256 MiB` for a 256 MiB cap. Without
-`--memory-max`, `geotiff-large` runs uncapped with a warning. The cap holds a process's anonymous
-memory and the page cache it newly reads or writes, which the kernel reclaims rather than kills
-for; library and fixture pages already cached by another process are charged elsewhere, so the
+`--memory-max`, `geotiff-large`, `zarr-large` and `geoparquet-large` run uncapped with a
+warning. The cap holds a process's anonymous memory and the page cache it newly reads or
+writes, which the kernel reclaims rather than kills for; library and fixture pages already
+cached by another process are charged elsewhere, so the
 peak resident memory the report shows can exceed the cap: a window read of `geotiff-large`
 reports 86 MB under a 64 MiB cap, and a 40 MiB cap kills a 16-window read (the report's MB are
 MiB). With a cap, terrio and GDAL get one block cache budget, `GDAL_CACHEMAX` and
@@ -1306,8 +1330,9 @@ their output with GDAL's: the cap would count the comparison against terrio. The
 cap is rounded down to whole pages, and before it opens its results file `run` checks that the
 worker's cgroup has the cap and no swap: `memory.swap.max` 0, or no such file and no active
 swap on the machine. It refuses a cap above a parent cgroup's `memory.max`, which would cap the
-workers lower. `geotiff-large` is run on request only: a changed file never selects it, as
-it needs its 2.1 GB fixture and is meant to run with `--memory-max`.
+workers lower. `geotiff-large`, `zarr-large` and `geoparquet-large` are run on request only: a
+changed file never selects them, as they need their 1.7–2.1 GB fixtures and are meant to run with
+`--memory-max`.
 
 `geotiff-large` measures the peak memory and time of reads of a file several times the cap
 (figures below: terrio 0.10.0 unless stated, GDAL 3.13.3). Its reads of bounded outputs (windows, threads, decimated; local and HTTP) peak on a desktop at
@@ -1334,6 +1359,40 @@ copies it under 512 MiB (13–16 s at 134–138 MB, five runs) and under 256 MiB
 (15 s at 117 MB); the other five were killed under the 256 MiB cap. A bare `gdal.Translate` under the same 256 MiB cap
 was never killed in four runs, at 64 MiB of anonymous memory and up to 40 MiB of dirty pages:
 the harness's worker (Python, numpy, the harness itself) adds the rest.
+
+`zarr-large` and `geoparquet-large` measure the same on a Zarr array and a GeoParquet file (terrio
+0.13.1, GDAL 3.13.3, one run of three samples per setting at loads of 3.6–13.5; times provisional).
+Under a 256 MiB cap, `zarr-large`'s window and threaded reads peak at 82–138 MB for terrio and
+94–165 MB for GDAL, locally and over HTTP, values exact (82–142 and 95–177 MB uncapped). Under the
+cap GDAL fails eight of the twelve reads of the store of plain chunks (`windows16` and `threads1` to
+`threads4`, local and HTTP): "CACHE_SIZE=… is not big enough to cache all needed tiles", with its
+12.8 MiB block cache. Its `translate` copies the array to `geotiff-large`'s tiled DEFLATE GeoTIFF.
+Uncapped, terrio's `convert` took 7.1–7.5 s at 3,840 MB (it reads the whole array), GDAL 6.4 s at
+188 MB from the chunks and 7.1 s at 3,206 MB from the shards, with identical pixels (1,073,741,824
+values). A known difference, tracked in #1278: terrio gives its copy of the ungeoreferenced store a
+geotransform, (0, 1, 0, 65536, 0, -1) (its origin at twice the height), where GDAL writes none, so
+the comparison reports a geotransform mismatch. Under a 512 MiB cap terrio refuses both copies (`ResourceLimitError`: a window of the
+whole 2 GiB array), and GDAL copies the chunks in 11.8 s at 130 MB and is killed on the shards;
+under 256 MiB GDAL is killed on both.
+
+`geoparquet-large`'s reads return about as many rows as GeoParquet's: 3,941 polygons in a bbox,
+64,694 in 16, and 3,996 rows for `where`, which reads every row group of the 1.9 GB file. Peak
+memory is the worker's peak resident set (MiB, `VmHWM`), which includes about 60-80 MiB of mapped
+libraries that a cgroup reclaims; bytes read are MB. Uncapped, terrio peaks at 150-252 MiB locally
+and 186-437 MiB over HTTP (437 at `threads8`), GDAL at 434-6,155 MiB and 544-6,281 MiB (`where`
+the highest). Under a 256 MiB cap GDAL is killed in every case. terrio completes every local case
+(149-253 MiB) and, over HTTP, `bbox`, `where`, the 16 bboxes through one handle and `threads1`
+(186-323 MiB, which is below the cap as the cgroup counts it); it is killed over HTTP on
+`threads2`, `threads4` and `threads8` (342-437 MiB uncapped, against the local reads' 236-252).
+The build before was killed on all five 16-bbox cases over HTTP (342-702 MiB uncapped). A bbox
+read of a file larger than the HTTP cache (64 MiB by default) fetches the data pages that hold its
+rows, as the local read reads them, not whole column chunks: the 16 bboxes read 262 MB over HTTP
+(207 requests) and 323 MB locally, where whole chunks read 490 MB (258 requests) over HTTP. A file
+the cache holds is read by whole chunks as before, which later bboxes of its row groups find in the
+cache: fetching their pages instead took 1.0 s instead of 0.57 s for the 16 bboxes of a 54 MB
+file. The memory of each decoded window goes back to the system when it is done. terrio's 16
+bboxes return one polygon more than GDAL's: its covering bbox (float32, rounded outward) meets
+the box, its geometry does not, and GDAL tests the geometry.
 
 `--base DIR` times a second terrio build in the same run, each case alternating this build, the
 base and GDAL: the report then lists the cases 10% or more slower or faster than the base. Install
@@ -1376,7 +1435,8 @@ On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a Gi
 3.13.3, with the base branch's harness, and posts the report. With no arguments it runs every
 format but the vector writes, `vector-ops`, `mcp`, `mcp-vector`, `warped-vrt` and the real-data formats (`geotiff-real`, `geoparquet-real`,
 `osm`) with one sample per tool
-(`geotiff-large` is meant to run locally, with `--memory-max`: the workflow does not offer it);
+(`geotiff-large`, `zarr-large` and `geoparquet-large` are meant to run locally, with
+`--memory-max`: the workflow does not offer them);
 `/perf-matrix geoparquet --only geoarrow` runs one format with the options of `run`; options
 alone (`/perf-matrix --samples 5`) run the read formats except the real-data ones and `warped-vrt`;
 `/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal`,
