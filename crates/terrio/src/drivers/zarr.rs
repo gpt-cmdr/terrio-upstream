@@ -30,11 +30,16 @@
 //! in `ovr_<N>x` groups described by a `multiscales` layout, as GDAL's overview builder lays
 //! them out, resampled with `OVERVIEW_RESAMPLING` (`NEAREST` by default; any `terrio translate`
 //! method).
+//!
+//! `COMPRESS` takes `NONE`, `ZLIB` (v2), `GZIP`, `ZSTD`, `LZ4` (v2) and `BLOSC`, with GDAL's `*_LEVEL`,
+//! `LZ4_ACCELERATION` and `BLOSC_*` options, and `BLOCKSIZE` sets the chunk size (the `encode`
+//! module). GDAL 3.13.3 has no creation option for sharding, which terrio does not write.
 
 use super::common;
 use super::zarr_store::{Node, Range};
 
 mod cube;
+mod encode;
 mod multidim;
 use crate::formats::RasterDriver;
 use crate::memfs;
@@ -45,7 +50,6 @@ use crate::{Error, RasterDataset, Result};
 pub(crate) use cube::write as write_cube;
 pub(crate) use multidim::{MdSource, md_open, md_write};
 use serde_json::{Value, json};
-use std::io::Read;
 use std::path::Path;
 
 fn bad(msg: impl std::fmt::Display) -> Error {
@@ -315,26 +319,76 @@ struct Array {
     shard_indexes: ShardIndexes,
     /// The array's decoded chunks in [`crate::block_cache`] ([`decode_chunk`]).
     cache: CacheHandle,
+    /// This open array, among those sharing `cache`: it places the chunks it kept itself as they
+    /// were, and those of the others only from a file still as it was.
+    id: u64,
 }
 
-/// An open array's identity in [`crate::block_cache`]: the chunks it decoded are dropped with it.
+/// An open array's identity in [`crate::block_cache`]: the chunks it decoded are dropped with the
+/// last open array that has it ([`CacheHandle::of`] shares it among the arrays open at once of a
+/// local store's array).
+#[derive(Debug, Clone)]
+struct CacheHandle(u64, std::sync::Arc<CacheOwner>);
+
+/// Drops the chunks of a [`CacheHandle`] with its last holder.
 #[derive(Debug)]
-struct CacheHandle(u64);
+struct CacheOwner(u64);
 
-impl Default for CacheHandle {
-    fn default() -> Self {
-        Self(crate::block_cache::new_handle())
-    }
-}
-
-impl Drop for CacheHandle {
+impl Drop for CacheOwner {
     fn drop(&mut self) {
         crate::block_cache::remove_handle(self.0);
     }
 }
 
+impl Default for CacheHandle {
+    fn default() -> Self {
+        let id = crate::block_cache::new_handle();
+        Self(id, std::sync::Arc::new(CacheOwner(id)))
+    }
+}
+
+/// What [`CacheHandle::of`] shares a handle by: the store's directory (as the path, not its lossy
+/// name), the node's key and its metadata document.
+type SharedKey = (std::path::PathBuf, String, String);
+
+/// The handles of the arrays open now whose chunks are shared, by [`CacheHandle::of`]'s key.
+static SHARED_HANDLES: std::sync::Mutex<Option<std::collections::HashMap<SharedKey, std::sync::Weak<CacheOwner>>>> =
+    std::sync::Mutex::new(None);
+
+/// Holds the lock of [`SHARED_HANDLES`] across a fork, for [`crate::par`]: the forking thread takes
+/// it before the process is copied and lets it go after, so that the child never starts with it
+/// held by a thread it does not have.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
+    crate::par::fork_safe();
+    held.push(Box::new(SHARED_HANDLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
+}
+
+impl CacheHandle {
+    /// The handle of the array at `node` whose metadata document is `meta`: the one the arrays
+    /// open now with the same document at the same place in a local directory share, so that
+    /// several readers of one array (a dataset per thread) decode each chunk once between them,
+    /// within the cache's size. Another reader's own for any other store (a store in memory, a
+    /// remote one, whose objects nothing tells changed), and for an array whose document differs.
+    /// A chunk another reader kept is checked against its file ([`Node::stamp`]).
+    fn of(node: &Node, meta: &Value) -> Self {
+        let Some(root) = node.local_root().filter(|r| !crate::memfs::is_virtual(r)) else { return Self::default() };
+        let key = (root.to_path_buf(), node.store_and_key().1.to_string(), meta.to_string());
+        crate::par::fork_safe();
+        let mut shared = SHARED_HANDLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shared = shared.get_or_insert_with(Default::default);
+        if let Some(owner) = shared.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Self(owner.0, owner);
+        }
+        shared.retain(|_, w| w.strong_count() > 0);
+        let handle = Self::default();
+        shared.insert(key, std::sync::Arc::downgrade(&handle.1));
+        handle
+    }
+}
+
 /// Parsed shard indexes and the bytes their entries take, at most [`SHARD_INDEX_CACHE_BYTES`].
-type ShardIndexes = std::sync::Mutex<(std::collections::HashMap<String, ShardIndex>, usize)>;
+type ShardIndexes = std::sync::Mutex<(std::collections::HashMap<String, (u64, ShardIndex)>, usize)>;
 
 /// A parsed shard index (see [`parse_index`]).
 type ShardIndex = std::sync::Arc<[Option<(u64, u64)>]>;
@@ -353,10 +407,16 @@ impl Array {
     }
 
     /// The index of the shard `key`, of `count` entries read from `range`, read once while the
-    /// array is open, as zarrita keeps them: a later window, or a strip of a window, in
-    /// the same shard fetches only its inner chunks. `None` when the shard is missing.
-    fn shard_index(&self, key: &str, count: usize, range: Range) -> Result<Option<ShardIndex>> {
-        if let Some(index) = self.shard_indexes.lock().ok().and_then(|c| c.0.get(key).cloned()) {
+    /// array is open, as zarrita keeps them: a later window, or a strip of a window, in the same
+    /// shard fetches only its inner chunks. It is read again when the shard has changed since
+    /// (`stamp`, [`Node::stamp`]); with no stamp (a shard changed less than the store's settle
+    /// time ago) the index the array has is used as it is: indexes are each array's own, never
+    /// shared. `None` when the shard is missing.
+    fn shard_index(&self, key: &str, count: usize, range: Range, stamp: Option<u64>) -> Result<Option<ShardIndex>> {
+        let want = stamp.unwrap_or(0);
+        if let Some(index) =
+            self.shard_indexes.lock().ok().and_then(|c| c.0.get(key).filter(|(s, _)| stamp.is_none() || *s == want).map(|(_, i)| i.clone()))
+        {
             return Ok(Some(index));
         }
         let Some(bytes) = self.node.get(key, range)? else { return Ok(None) };
@@ -366,15 +426,18 @@ impl Array {
         let index: ShardIndex = parse_index(&bytes[..count * 16]).into();
         // Kept unless another window read it meanwhile, which counted its bytes.
         if let Ok(mut c) = self.shard_indexes.lock()
-            && !c.0.contains_key(key)
+            && c.0.get(key).is_none_or(|(s, _)| stamp.is_some() && *s != want)
         {
             let size = count * std::mem::size_of::<Option<(u64, u64)>>();
             // Dropped all at once when full: an LRU would suit windows wandering over many shards.
             if size <= SHARD_INDEX_CACHE_BYTES {
+                if c.0.remove(key).is_some() {
+                    c.1 -= size;
+                }
                 if c.1 + size > SHARD_INDEX_CACHE_BYTES {
                     *c = Default::default();
                 }
-                c.0.insert(key.to_string(), index.clone());
+                c.0.insert(key.to_string(), (want, index.clone()));
                 c.1 += size;
             }
         }
@@ -522,7 +585,8 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
             dims,
             attrs,
             shard_indexes: ShardIndexes::default(),
-            cache: CacheHandle::default(),
+            cache: CacheHandle::of(node, &m),
+            id: crate::block_cache::new_handle(),
         }));
     }
     let m = match (v2, node.json("zarr.json")?) {
@@ -572,7 +636,8 @@ fn read_array_opt(node: &Node) -> Result<Option<Array>> {
         dims,
         attrs: m["attributes"].clone(),
         shard_indexes: ShardIndexes::default(),
-        cache: CacheHandle::default(),
+        cache: CacheHandle::of(node, &m),
+        id: crate::block_cache::new_handle(),
     }))
 }
 
@@ -672,13 +737,6 @@ fn copied(b: &[u8], what: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The buffer a decompressor writes at most `most` bytes, and one more, into: reserved at once, so
-/// that a chunk's decoded bytes are not held twice (or reserved twice over) as a growing buffer
-/// is moved or doubled.
-fn codec_output(most: usize) -> Result<Vec<u8>> {
-    buffer(most.saturating_add(1), "a Zarr chunk's decoded bytes")
-}
-
 /// An LZ4 block decoded into a buffer of `size` bytes, allocated fallibly: the bytes it decodes to.
 fn lz4_into(block: &[u8], size: usize, what: &str) -> Result<Vec<u8>> {
     let mut out = crate::dataset::fallible::filled(size, 0u8, "an LZ4 block")?;
@@ -687,13 +745,122 @@ fn lz4_into(block: &[u8], size: usize, what: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Inflates a zlib stream, or (`gzip`) the Deflate data of a gzip member, into `out`: the bytes
+/// it decoded and the bytes of `stream` it read (up to 3 more than the stream's own, read ahead),
+/// decoding to more than `out.len()` bytes being an error. A zlib stream's Adler-32 is
+/// checked; a gzip member's CRC-32 is its caller's to check. fdeflate, pure Rust, as for GeoTIFF:
+/// 1.45x zlib-rs's speed on 512 x 512 float32 chunks.
+fn inflate_into(stream: &[u8], out: &mut [u8], gzip: bool, what: &str) -> Result<(usize, usize)> {
+    use fdeflate::DecompressionError as E;
+    let mut z = fdeflate::Decompressor::new();
+    let error = |e: E| {
+        let why = match e {
+            E::InsufficientInput => "a truncated stream",
+            E::WrongChecksum => "an Adler-32 that does not match its data",
+            E::BadZlibHeader => "not a zlib stream",
+            E::DistanceTooFarBack | E::InputStartsWithRun => "a back-reference before the start of the data",
+            _ => "invalid Deflate data",
+        };
+        bad(format!("{what}: {why}"))
+    };
+    if gzip {
+        // A zlib header (32 KiB window, no dictionary) given first, so that the raw Deflate data
+        // decodes as a zlib stream; the gzip trailer's first 4 bytes are then read in place of an
+        // Adler-32 and not checked.
+        z.ignore_adler32();
+        z.read(&[0x78, 0x01], out, 0, false).map_err(error)?;
+    }
+    let (mut used, mut written) = (0, 0);
+    while !z.is_done() {
+        let (i, o) = z.read(&stream[used..], out, written, true).map_err(error)?;
+        (used, written) = (used + i, written + o);
+        if i == 0 && o == 0 {
+            // No progress. With room left in the output, the stream was cut short; with the output
+            // full, it goes on, or, all of it read (the decoder reads up to 8 bytes ahead, so a
+            // stream decoding a few bytes too many reads all of it too), was cut short.
+            let more = format!("{what} decompressing to more than {} bytes", out.len());
+            return Err(if written < out.len() {
+                error(E::InsufficientInput)
+            } else if used < stream.len() {
+                bad(more)
+            } else {
+                bad(format!("{more}, or a stream cut short"))
+            });
+        }
+    }
+    Ok((written, used))
+}
+
+/// A zlib stream (or a gzip member) inflated into a buffer of at most `most` bytes, allocated
+/// fallibly, and the bytes of `stream` read: [`inflate_into`].
+fn inflated(stream: &[u8], most: usize, gzip: bool, what: &str) -> Result<(Vec<u8>, usize)> {
+    let mut out = crate::dataset::fallible::filled(most, 0u8, "a Zarr chunk's decoded bytes")?;
+    let (n, used) = inflate_into(stream, &mut out, gzip, what)?;
+    out.truncate(n);
+    Ok((out, used))
+}
+
+/// The first gzip member (RFC 1952) of a chunk decoded to at most `most` bytes, its CRC-32 and
+/// size checked against its trailer. A chunk is one member as numcodecs and GDAL write it, its
+/// trailer the chunk's last 8 bytes; when those do not match, the chunk is decoded again by
+/// flate2's reader, which finds the member's own trailer and leaves what follows (padding, or more
+/// members) unread. A header with a CRC-16 of its own, which numcodecs and GDAL do not write, is
+/// left to flate2's reader, which checks it.
+fn gunzip(b: &[u8], most: usize) -> Result<Vec<u8>> {
+    let by_flate2 = || {
+        let mut out = buffer(most.saturating_add(1), "a Zarr chunk's decoded bytes")?;
+        let gz = flate2::read::GzDecoder::new(b);
+        std::io::Read::read_to_end(&mut std::io::Read::take(gz, (most as u64).saturating_add(1)), &mut out)
+            .map_err(|e| bad(format!("gzip: a chunk: {e}")))?;
+        if out.len() > most {
+            return Err(bad(format!("gzip: a chunk decompressing to more than {most} bytes")));
+        }
+        Ok(out)
+    };
+    let truncated = || bad("gzip: a truncated member");
+    let Some(&[0x1f, 0x8b, 8, flags]) = b.get(..4) else {
+        return Err(bad("gzip: not a Deflate gzip member"));
+    };
+    if flags & 0xe0 != 0 {
+        // Reserved flags, refused as zlib refuses them.
+        return Err(bad("gzip: a member header with reserved flags set"));
+    }
+    let mut at = 10usize;
+    if flags & 0x04 != 0 {
+        let x = b.get(at..at + 2).ok_or_else(truncated)?;
+        at += 2 + usize::from(u16::from_le_bytes([x[0], x[1]]));
+    }
+    // A file name, then a comment, each ending in a zero byte.
+    for flag in [0x08, 0x10] {
+        if flags & flag != 0 {
+            at += 1 + b.get(at..).and_then(|r| r.iter().position(|&c| c == 0)).ok_or_else(truncated)?;
+        }
+    }
+    if flags & 0x02 != 0 {
+        return by_flate2();
+    }
+    let tail = b.len().checked_sub(8).filter(|&t| t >= at).ok_or_else(truncated)?;
+    // With the trailer, which the decoder reads in place of an Adler-32.
+    let (out, used) = inflated(&b[at..], most, true, "gzip: a chunk")?;
+    let crc = zlib_rs::crc32::crc32(0, &out) as usize;
+    // The last 8 bytes are the member's own trailer only if the decoder read up to them: a member
+    // ending 4 or more bytes before them, its trailer then not checked, reads at most 3 bytes past
+    // its CRC-32.
+    let own = at + used >= tail + 4;
+    if own && le_u32_at(b, tail) == Some(crc) && le_u32_at(b, tail + 4) == Some(out.len() as u32 as usize) {
+        return Ok(out);
+    }
+    drop(out);
+    by_flate2()
+}
+
 /// Decodes one chunk's bytes, to at most `most` bytes: more is an error rather than an allocation
 /// of whatever a small chunk expands to, and a size the chunk states past `most` is refused
 /// before it is allocated.
 fn decompress(codec: &Codec, b: Vec<u8>, most: usize) -> Result<Vec<u8>> {
     Ok(match codec {
-        Codec::Zlib => read_at_most(flate2::read::ZlibDecoder::new(&b[..]), most, "zlib: a chunk")?,
-        Codec::Gzip => read_at_most(flate2::read::GzDecoder::new(&b[..]), most, "gzip: a chunk")?,
+        Codec::Zlib => inflated(&b, most, false, "zlib: a chunk")?.0,
+        Codec::Gzip => gunzip(&b, most)?,
         Codec::Zstd => zstd_decode(&b, most)?,
         Codec::Lz4 => {
             // numcodecs' LZ4: the uncompressed size (u32, little-endian), then an LZ4 block,
@@ -713,39 +880,44 @@ fn decompress(codec: &Codec, b: Vec<u8>, most: usize) -> Result<Vec<u8>> {
     })
 }
 
-/// Reads a decompressing reader to its end, `what` decompressing to more than `most` bytes being
-/// an error.
-fn read_at_most(r: impl Read, most: usize, what: &str) -> Result<Vec<u8>> {
-    let mut out = codec_output(most)?;
-    r.take((most as u64).saturating_add(1)).read_to_end(&mut out)?;
-    if out.len() > most {
-        return Err(bad(format!("{what} decompressing to more than {most} bytes")));
-    }
-    Ok(out)
-}
-
 /// The bytes past a block's end that `zrip` keeps room for in its output, which a buffer it
 /// decodes into needs besides the output so that it does not grow.
 const ZRIP_SLACK: usize = 64;
 
 /// Decompresses every frame of `b`, to at most `most` bytes: more is an error rather than an
-/// allocation of whatever a small chunk expands to. The output is reserved at once, fallibly, as
-/// `codec_output`'s is.
+/// allocation of whatever a small chunk expands to. The output is reserved at once, fallibly.
 fn zstd_decode(b: &[u8], most: usize) -> Result<Vec<u8>> {
     let mut out = buffer(most.saturating_add(ZRIP_SLACK), "a Zarr chunk's decoded bytes")?;
-    zrip::DecompressContext::new().decompress_into_with_limit(b, &mut out, most).map_err(|e| match e {
+    ZSTD.with_borrow_mut(|z| z.decompress_into_with_limit(b, &mut out, most)).map_err(|e| zstd_error(e, most))?;
+    Ok(out)
+}
+
+/// Decompresses every frame of `b` into `out`, more than `out.len()` bytes being an error, and
+/// returns how many bytes it decoded.
+fn zstd_into(b: &[u8], out: &mut [u8]) -> Result<usize> {
+    ZSTD.with_borrow_mut(|z| z.decompress_to_slice(b, out)).map_err(|e| zstd_error(e, out.len()))
+}
+
+fn zstd_error(e: zrip::DecompressError, most: usize) -> Error {
+    match e {
         zrip::DecompressError::OutputTooSmall => bad(format!("zstd: a chunk decompressing to more than {most} bytes")),
         e => bad(format!("zstd: {e}")),
-    })?;
-    Ok(out)
+    }
+}
+
+thread_local! {
+    /// This thread's Zstandard decoder, its tables and buffers reused from stream to stream (a
+    /// Blosc chunk holds one per block). Each thread keeps its own for its lifetime: a fixed
+    /// workspace, a block's literals and the entropy tables.
+    static ZSTD: std::cell::RefCell<zrip::DecompressContext> = std::cell::RefCell::new(zrip::DecompressContext::new());
 }
 
 /// Decompresses a Blosc (version 1 format) buffer of at most `most` bytes: a header declaring more
 /// is refused before anything is allocated, and each block decompresses to its size or is an
 /// error, as in c-blosc. A block is decompressed into the output; a byte-shuffled one is
 /// decompressed into a reused scratch block and interleaved into the output, and a bit-shuffled
-/// one has its byte planes built in the scratch and interleaved back. LZ4 and stored streams are
-/// decoded in place, the other compressors through their decoder's buffer.
+/// one has its byte planes built in the scratch and interleaved back. LZ4, Zstandard and stored
+/// streams are decoded in place, the other compressors through their decoder's buffer.
 fn blosc_decompress(src: &[u8], most: usize) -> Result<Vec<u8>> {
     if src.len() < 16 {
         return Err(bad("Blosc: truncated header"));
@@ -884,8 +1056,8 @@ fn blosc_block(src: &[u8], mut pos: usize, nsplits: usize, compressor: u8, dst: 
             }
             0 => put(part, blosclz_decompress(stream, neblock)?)?,
             1 => lz4_flex::block::decompress_into(stream, part).map_err(|e| bad(format!("Blosc LZ4: {e}")))?,
-            3 => put(part, read_at_most(flate2::read::ZlibDecoder::new(stream), neblock, "Blosc zlib: a block")?)?,
-            4 => put(part, zstd_decode(stream, neblock)?)?,
+            3 => inflate_into(stream, part, false, "Blosc zlib: a block")?.0,
+            4 => zstd_into(stream, part)?,
             c => return Err(Error::Unsupported(format!("Blosc compressor {c} is not supported"))),
         };
         if n != neblock {
@@ -1543,26 +1715,50 @@ fn decode_chunk(
     // Keyed by the chunk's place in the grid and an inner chunk's in its shard's index (0 unsharded).
     let slot = chunk_slot(a, idx);
     let cache_key = |inner: usize| Some((slot?, u32::try_from(inner).ok()?));
+    // The chunk's file as it is now ([`Node::stamp`]), taken once and before the file is read, and
+    // only when a chunk may be placed from the cache or kept (an unsharded chunk of a read that
+    // does neither, such as a whole array's, asks the file system nothing; a shard is asked once,
+    // for its index): a kept chunk is placed only if its file is still
+    // as it was, which another reader of the array's chunks ([`CacheHandle::of`]) may have kept long
+    // ago. `None`: the chunk is neither kept nor placed.
+    let stamped = std::sync::OnceLock::new();
+    let stamp_now = || *stamped.get_or_init(|| a.node.stamp(&key));
     // Places the chunk from the cache into the output through `put`, if it is there: whether it was.
     let place_cached = |pipeline: &Pipeline, inner: usize, origin: &[usize], cshape: &[usize]| {
         let Some(chunk) = cache_key(inner).and_then(|(s, i)| crate::block_cache::get(a.cache.0, s, i)) else { return false };
         let tiff::decoder::DecodingResult::U8(bytes) = &chunk.samples else { return false };
+        // Its own, as it kept it; another array's only from a file as it was and settled.
+        if chunk.owner != a.id && stamp_now().is_none_or(|s| chunk.stamp != s) {
+            return false;
+        }
         put(bytes, &stored_strides(pipeline, cshape), origin, cshape);
         true
     };
+    let keeps = |origin: &[usize], cshape: &[usize]| region.is_some_and(|r| partly_covered(a, r, origin, cshape));
     let keep = |inner: usize, origin: &[usize], cshape: &[usize], buf: Decoded| {
+        // Kept with the stamp taken before the read; none taken, or `None` (a file changed less than
+        // the store's settle time ago), leaves 0, which no other array places.
         if let Some((s, i)) = cache_key(inner)
-            && region.is_some_and(|r| partly_covered(a, r, origin, cshape))
+            && keeps(origin, cshape)
         {
-            // A placeholder image size: the cache counts a chunk's bytes, and Zarr reads never
-            // use the size.
-            let len = buf.bytes.len();
-            crate::block_cache::insert_within(a.cache.0, s, i, tiff::decoder::DecodingResult::U8(buf.bytes), (len, 1), kept_per_array());
+            let stamp = stamped.get().copied().flatten().unwrap_or(0);
+            // The chunk's bytes are counted by the cache: Zarr reads never use an image size.
+            crate::block_cache::insert_stamped(
+                a.cache.0,
+                s,
+                i,
+                tiff::decoder::DecodingResult::U8(buf.bytes),
+                (a.id, stamp),
+                kept_per_array(),
+            );
         }
     };
     let Some(shard) = p.shard.as_ref().filter(|_| p.codecs.is_empty()) else {
         if place_cached(p, 0, &origin, &a.chunks) {
             return Ok(());
+        }
+        if keeps(&origin, &a.chunks) {
+            stamp_now();
         }
         let Some(raw) = a.node.get(&key, Range::Whole).map_err(err)? else { return Ok(()) };
         let buf = chunk_buffer(p, raw, &a.chunks, a.data_type, &fill, allow_big).map_err(err)?;
@@ -1572,7 +1768,10 @@ fn decode_chunk(
     };
     let (count, index_len) = shard.index_len(&a.chunks).map_err(err)?;
     let range = if shard.index_at_start { Range::At(0, index_len as u64) } else { Range::Suffix(index_len as u64) };
-    let Some(index) = a.shard_index(&key, count, range).map_err(err)? else { return Ok(()) };
+    // The shard as it is now, before its index is read: that index, and the inner chunks kept
+    // from it, are of the shard that has this stamp.
+    let stamp = stamp_now();
+    let Some(index) = a.shard_index(&key, count, range, stamp).map_err(err)? else { return Ok(()) };
     let inner_grid: Vec<usize> = a.chunks.iter().zip(&shard.chunks).map(|(c, i)| c.div_ceil(*i)).collect();
     // The inner chunks wanted and not cached, by offset in the shard: (offset, end, origin, index).
     let mut chosen: Vec<(u64, u64, Vec<usize>, usize)> = Vec::new();
@@ -1671,6 +1870,19 @@ fn read_region_with(
     allow_big: bool,
     cancel: Option<&crate::cancel::Cancellation>,
 ) -> Result<Vec<u8>> {
+    let n = region_len(a, shape, allow_big, cancel)?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = repeated(&a.fill_bytes(), n, "a Zarr region")?;
+    fill_region(a, start, shape, requests, allow_big, cancel, &mut out)?;
+    Ok(out)
+}
+
+/// The elements of a region of shape `shape` of an array, once its chunks are known readable: a
+/// region the process cannot hold is refused before a chunk is listed or a byte allocated (its
+/// size comes from the metadata).
+fn region_len(a: &Array, shape: &[usize], allow_big: bool, cancel: Option<&crate::cancel::Cancellation>) -> Result<usize> {
     if let Some(c) = cancel {
         c.check()?;
     }
@@ -1679,15 +1891,27 @@ fn read_region_with(
         return Err(bad("chunk shape and array shape differ in rank"));
     }
     let size = a.data_type.size_bytes();
-    // A region the process cannot hold is refused before a chunk is listed or a byte allocated:
-    // its size comes from the metadata.
     let bytes = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)).and_then(|n| n.checked_mul(size));
     let n = crate::dataset::fallible::check_usable(bytes, || format!("a region of shape {shape:?} is too large")).map_err(limited)? / size;
     check_chunks(a, allow_big)?;
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    let out = std::sync::Mutex::new(repeated(&a.fill_bytes(), n, "a Zarr region")?);
+    Ok(n)
+}
+
+/// Decodes the chunks of the region of shape `shape` at `start` into `out`, its
+/// [`region_len`] little-endian elements in C order, set beforehand to the fill value where a
+/// chunk is missing: as [`read_region_with`].
+fn fill_region(
+    a: &Array,
+    start: &[usize],
+    shape: &[usize],
+    requests: usize,
+    allow_big: bool,
+    cancel: Option<&crate::cancel::Cancellation>,
+    out: &mut [u8],
+) -> Result<()> {
+    let nd = a.shape.len();
+    let size = a.data_type.size_bytes();
+    let out = std::sync::Mutex::new(out);
     let first: Vec<usize> = (0..nd).map(|d| start[d] / a.chunks[d]).collect();
     let counts: Vec<usize> = (0..nd).map(|d| (start[d] + shape[d] - 1) / a.chunks[d] - first[d] + 1).collect();
     // Fewer chunks than elements: the product of the counts does not overflow.
@@ -1711,7 +1935,7 @@ fn read_region_with(
     if let Some(c) = cancel {
         c.check()?;
     }
-    out.into_inner().map_err(|_| bad("a chunk decoder panicked"))
+    out.into_inner().map(|_| ()).map_err(|_| bad("a chunk decoder panicked"))
 }
 
 /// Selected positions grouped by chunk: `(chunk, [(position, index)])`, chunks in increasing order.
@@ -2180,20 +2404,65 @@ impl Level {
             start[d] = lo;
             shape[d] = hi - lo + 1;
         }
-        let bytes = read_region_with(a, &start, &shape, requests, allow_big, cancel)?;
-        // Rearranged band-major, north-up, from the region's little-endian elements.
+        // The region's elements: refused before any product of its shape is taken when the
+        // process cannot hold it (two bands far apart span a large region), as the reads below
+        // would refuse it.
+        let n = region_len(a, &shape, allow_big, cancel)?;
         let size = a.data_type.size_bytes();
         let strides: Vec<usize> = (0..nd).map(|d| shape[d + 1..].iter().product()).collect();
         let (xs, ys) = (strides[self.xd], strides[self.yd]);
         // The offset of each band's values in the region read.
         let band_offsets: Vec<usize> =
             indices.iter().map(|i| self.bds.iter().enumerate().map(|(k, &d)| (i[k] - start[d]) * strides[d]).sum()).collect();
+        // At most `n` elements a band (the window is in the region), checked by `Level::read`.
+        let len = bands.len().checked_mul(w.width * w.height).ok_or_else(|| bad("a window too large"))?;
+        // A region whose elements are the window's values in their order (north up, along rows,
+        // the bands one after another as asked, nothing else) is decoded into the values in place
+        // rather than into bytes copied into them: one buffer of the window's size, not two.
+        #[cfg(target_endian = "little")]
+        if len > 0
+            && !self.south_up
+            && xs == 1
+            && ys == w.width
+            && band_offsets.iter().enumerate().all(|(k, &o)| o == k * w.width * w.height)
+            && n == len
+        {
+            let fill = a.fill_bytes();
+            macro_rules! in_place {
+                ($t:ty, $variant:ident) => {{
+                    let value = <$t>::from_le_bytes(
+                        fill[..].try_into().map_err(|_| bad(format!("a fill value of {} bytes for elements of {size}", fill.len())))?,
+                    );
+                    let mut out: Vec<$t> = crate::dataset::fallible::filled(n, value, "a Zarr window")?;
+                    // The elements' bytes, little-endian on this target as the region's are.
+                    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut out[..]);
+                    fill_region(a, &start, &shape, requests, allow_big, cancel, bytes)?;
+                    RasterData::$variant(out)
+                }};
+            }
+            return Ok(match a.data_type {
+                DataType::U8 => in_place!(u8, U8),
+                DataType::I8 => in_place!(i8, I8),
+                DataType::U16 => in_place!(u16, U16),
+                DataType::I16 => in_place!(i16, I16),
+                DataType::U32 => in_place!(u32, U32),
+                DataType::I32 => in_place!(i32, I32),
+                DataType::U64 => in_place!(u64, U64),
+                DataType::I64 => in_place!(i64, I64),
+                DataType::F32 => in_place!(f32, F32),
+                DataType::F64 => in_place!(f64, F64),
+            });
+        }
+        let mut bytes = Vec::new();
+        if n > 0 {
+            bytes = repeated(&a.fill_bytes(), n, "a Zarr region")?;
+            fill_region(a, &start, &shape, requests, allow_big, cancel, &mut bytes)?;
+        }
+        // Rearranged band-major, north-up, from the region's little-endian elements.
         let index = |offset: usize, r: usize, c: usize| {
             let rr = if self.south_up { w.height - 1 - r } else { r };
             (c * xs + rr * ys + offset) * size
         };
-        // Checked by `Level::read`.
-        let len = bands.len() * w.width * w.height;
         macro_rules! reorder {
             ($t:ty, $variant:ident) => {{
                 let mut out: Vec<$t> = Vec::new();
@@ -2315,11 +2584,47 @@ impl Level {
 /// its multiscales layout.
 struct ZarrSource {
     levels: Vec<Level>,
+    /// Whether its header lists the arrays of the group it was opened by (`SUBDATASET_*` items),
+    /// which the whole read ([`read_node`]) does not give.
+    lists_subdatasets: bool,
 }
 
 impl crate::cog::WindowSource for ZarrSource {
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.levels[1..].iter().map(Level::size).collect()
+    }
+
+    /// A window reads the chunks it covers alone. A group that lists arrays (it holds more than
+    /// one), opened by its name, is left to the whole read (as it was), which lists none of them.
+    fn reads_by_window(&self) -> bool {
+        !self.lists_subdatasets
+    }
+
+    /// The whole read ([`read_node`]) gives the header's metadata items, but for a group's list
+    /// of its arrays.
+    fn whole_read_keeps_metadata(&self) -> bool {
+        !self.lists_subdatasets
+    }
+
+    /// The height of the chunks read alone (a shard's inner chunks, when it is read by parts).
+    /// A south-up array aligns its strips to them only when its height is a whole number of them.
+    fn row_alignment(&mut self) -> Option<usize> {
+        let l = &self.levels[0];
+        let p = &l.array.pipeline;
+        // A chunk shape short of the array's rank has none, and is refused when read.
+        let h = match &p.shard {
+            Some(shard) if p.codecs.is_empty() => shard.chunks.get(l.yd),
+            _ => l.array.chunks.get(l.yd),
+        }
+        .copied()?;
+        let rows = l.array.shape[l.yd];
+        (h > 0 && (!l.south_up || rows.is_multiple_of(h))).then_some(h)
+    }
+
+    /// The directory of a local store, which an output inside it would replace; remote stores
+    /// have none.
+    fn input_paths(&self) -> Result<Vec<String>> {
+        Ok(self.levels[0].array.node.local_root().map(|p| p.to_string_lossy().into_owned()).into_iter().collect())
     }
 
     fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
@@ -2484,7 +2789,10 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         rows,
         bands,
         x_min: gt[0],
-        y_min: if south_up { gt[3] } else { gt[3] + gt[5] * rows as f64 },
+        // A north-up grid's origin is its top; a south-up grid's, and that of a raster without
+        // a geotransform (which spans (0, 0) to (cols, rows), as `common::make_raster` builds
+        // them), is its bottom.
+        y_min: if has_gt && gt[5] < 0.0 { gt[3] + gt[5] * rows as f64 } else { gt[3] },
         cell_size_x: gt[1],
         cell_size_y: gt[5].abs(),
         nodata: array.fill.unwrap_or(-9999.0),
@@ -2503,8 +2811,11 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
         })
         .collect();
     // A group opened: its arrays, as GDAL lists them (for its header: not to read its pixels).
+    let mut lists_subdatasets = false;
     if list_subdatasets && array.node != *node {
-        header.raster.metadata.extend(subdatasets(node));
+        let items = subdatasets(node);
+        lists_subdatasets = !items.is_empty();
+        header.raster.metadata.extend(items);
     }
 
     // The lower-resolution levels of the multiscales layout, largest first.
@@ -2527,7 +2838,7 @@ fn open_node_with<const ENGINE: bool>(node: &Node, list_subdatasets: bool) -> Re
     }
     levels.sort_by_key(|l| std::cmp::Reverse(l.size().0 * l.size().1));
     levels.insert(0, Level { array, xd, yd, bds, south_up });
-    Ok((header, ZarrSource { levels }))
+    Ok((header, ZarrSource { levels, lists_subdatasets }))
 }
 
 /// The index along each of dimensions of sizes `sizes` of a band (numbered from 1), the last
@@ -2892,13 +3203,13 @@ enum Version {
     V3,
 }
 
-/// A compressor terrio writes: the codec and its level, and its metadata.
-type Compressor = (Option<(Codec, u32)>, Value);
+/// A compressor terrio writes: the codec and its level, its metadata, and its Blosc parameters.
+type Compressor = (Option<(Codec, u32)>, Value, Option<encode::Blosc>);
 
 /// The compressor `name` (GDAL's `COMPRESS`) at the level of the creation options `co`'s
 /// `ZLIB_LEVEL` (1 to 9, default 6), `GZIP_LEVEL` (1 to 9, default 6) or `ZSTD_LEVEL` (1 to 22,
-/// default 1). As GDAL 3.13.3 does, every level given is checked, and the levels of other codecs
-/// are ignored.
+/// default 1). Every level given is checked (GDAL 3.13.3 fails only for the codec it compresses
+/// with), and the levels of other codecs are not used.
 fn compressor(name: Option<&str>, co: &[(String, String)], version: Version) -> Result<Compressor> {
     let level = |key: &str, max: u32, default: u32| match co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
         None => Ok(default),
@@ -2910,8 +3221,12 @@ fn compressor(name: Option<&str>, co: &[(String, String)], version: Version) -> 
             .ok_or_else(|| Error::InvalidArgument(format!("invalid {key} '{v}' (1 to {max})"))),
     };
     let (zlib, gzip, zstd) = (level("ZLIB_LEVEL", 9, 6)?, level("GZIP_LEVEL", 9, 6)?, level("ZSTD_LEVEL", 22, 1)?);
+    // Blosc and LZ4 and their options, after the levels above are checked: they are, whatever the codec.
+    if let Some(c) = encode::compressor(name, co, version)? {
+        return Ok(c);
+    }
     let v3 = version == Version::V3;
-    Ok(match name.map(str::to_ascii_uppercase).as_deref() {
+    let (codec, meta) = match name.map(str::to_ascii_uppercase).as_deref() {
         None | Some("NONE") => (None, Value::Null),
         Some("ZLIB") | Some("DEFLATE") if !v3 => (Some((Codec::Zlib, zlib)), json!({"id": "zlib", "level": zlib})),
         Some("GZIP") if v3 => (Some((Codec::Gzip, gzip)), json!({"name": "gzip", "configuration": {"level": gzip}})),
@@ -2919,15 +3234,19 @@ fn compressor(name: Option<&str>, co: &[(String, String)], version: Version) -> 
         Some("ZSTD") if v3 => (Some((Codec::Zstd, zstd)), json!({"name": "zstd", "configuration": {"level": zstd, "checksum": false}})),
         Some("ZSTD") => (Some((Codec::Zstd, zstd)), json!({"id": "zstd", "level": zstd})),
         Some(other) => {
-            let names = if v3 { "NONE, GZIP, ZSTD" } else { "NONE, ZLIB, GZIP, ZSTD" };
+            let names = if v3 { "NONE, GZIP, ZSTD, BLOSC" } else { "NONE, ZLIB, GZIP, ZSTD, LZ4, BLOSC" };
             return Err(Error::InvalidArgument(format!("Zarr compression '{other}' is not supported ({names})")));
         }
-    })
+    };
+    Ok((codec, meta, None))
 }
 
-/// `data` compressed by `codec` at its level (Zstandard above level 4 needs the `libzstd`
-/// feature; without it, `zrip` writes level 4).
-fn compress(codec: &Option<(Codec, u32)>, data: Vec<u8>) -> Result<Vec<u8>> {
+/// `data`, elements of `typesize` bytes, compressed by `codec` at its level (Zstandard above level 4
+/// needs the `libzstd` feature; without it, `zrip` writes level 4) or, for Blosc, by `blosc`.
+fn compress(codec: &Option<(Codec, u32)>, blosc: &Option<encode::Blosc>, data: Vec<u8>, typesize: usize) -> Result<Vec<u8>> {
+    if let Some(b) = blosc {
+        return b.compress(&data, typesize);
+    }
     use crate::deflate_compress::{Level, zlib_compress};
     // ZLIB and GZIP levels are checked to be 1 to 9 ([`compressor`]).
     let deflate = |level: u32| Level::new(level).map(|l| zlib_compress(&data, l)).ok_or_else(|| bad(format!("Deflate level {level}")));
@@ -2947,6 +3266,9 @@ fn compress(codec: &Option<(Codec, u32)>, data: Vec<u8>) -> Result<Vec<u8>> {
             out
         }
         Some((Codec::Zstd, level)) => crate::zstandard::compress(&data, level as i32).map_err(|e| bad(format!("zstd: {e}")))?,
+        // numcodecs' LZ4: the size of the data (u32, little-endian), then an LZ4 block. The acceleration
+        // is recorded; the encoder has one speed.
+        Some((Codec::Lz4, _)) => lz4_flex::block::compress_prepend_size(&data),
         _ => data,
     })
 }
@@ -3056,10 +3378,20 @@ fn put_le(data: Samples, size: usize, start: usize, dst: &mut [u8]) {
     put!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
 }
 
+/// The most bytes that the chunks written in parallel at once hold, with their compressed copies.
+const CHUNK_BATCH_BYTES: usize = 1 << 30;
+
+/// How many chunks that each hold `peak_bytes` while they are written (the chunk and what its
+/// compression holds) are written in parallel at once: all that [`CHUNK_BATCH_BYTES`] holds, and at
+/// least one.
+fn chunks_in_flight(peak_bytes: usize) -> usize {
+    (CHUNK_BATCH_BYTES / peak_bytes.max(1)).max(1)
+}
+
 /// Writes one array (metadata and chunks), returning its metadata documents by file name.
 fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version) -> Result<Vec<(String, Value)>> {
     memfs::create_dir_all(dir)?;
-    let (codec, compressor_meta) = compressor;
+    let (codec, compressor_meta, blosc) = compressor;
     let (size, nd) = (a.data_type.size_bytes(), a.shape.len());
     let grid: Vec<usize> = a.shape.iter().zip(a.chunks).map(|(s, c)| s.div_ceil(*c)).collect();
     let chunk_len: usize = a.chunks.iter().product();
@@ -3069,8 +3401,14 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
         super::gtiff_write::encode_sample_le(a.data_type, f, &mut one);
         fill = one;
     }
-    // Chunks are built, compressed and written in parallel.
-    let results = crate::par::map_range_coarse(grid.iter().product::<usize>(), |k| -> Result<()> {
+    // Chunks are built, compressed and written in parallel, in batches that hold at most
+    // [`CHUNK_BATCH_BYTES`] of chunks and their compressed copies at once (a `BLOCKSIZE` makes chunks
+    // of up to 1 GiB): one batch is all the chunks, except for large ones.
+    let total = grid.iter().product::<usize>();
+    let chunk_bytes = chunk_len * size;
+    // A chunk, and its compressed copy (Blosc: its buffer, a block and a stream).
+    let batch = chunks_in_flight(chunk_bytes.saturating_add(blosc.as_ref().map_or(chunk_bytes, |b| b.peak_bytes(chunk_bytes, size))));
+    let write_chunk = |k: usize| -> Result<()> {
         // The chunk's index along each dimension (C order).
         let mut idx = vec![0usize; nd];
         let mut rest = k;
@@ -3078,7 +3416,8 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
             idx[d] = rest % grid[d];
             rest /= grid[d];
         }
-        let mut chunk = vec![0u8; chunk_len * size];
+        // Fallibly: a `BLOCKSIZE` allows chunks of up to 1 GiB, which the machine may not hold.
+        let mut chunk = crate::dataset::fallible::filled(chunk_len * size, 0u8, "a Zarr chunk")?;
         // Only a chunk past the array's edge keeps samples of its fill value.
         let partial = (0..nd).any(|d| (idx[d] + 1) * a.chunks[d] > a.shape[d]);
         if a.fill.is_some() && partial {
@@ -3108,10 +3447,13 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
                 p
             }
         };
-        memfs::write(&file, compress(codec, chunk)?)?;
+        memfs::write(&file, compress(codec, blosc, chunk, size)?)?;
         Ok(())
-    });
-    results.into_iter().collect::<Result<Vec<()>>>()?;
+    };
+    for start in (0..total).step_by(batch) {
+        let results = crate::par::map_range_coarse(batch.min(total - start), |i| write_chunk(start + i));
+        results.into_iter().collect::<Result<Vec<()>>>()?;
+    }
     let docs = match version {
         Version::V2 => {
             let zarray = json!({
@@ -3130,7 +3472,9 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
         }
         Version::V3 => {
             let mut codecs = vec![json!({"name": "bytes", "configuration": {"endian": "little"}})];
-            if !compressor_meta.is_null() {
+            if let Some(b) = blosc {
+                codecs.push(b.meta_v3(Some(size)));
+            } else if !compressor_meta.is_null() {
                 codecs.push(compressor_meta.clone());
             }
             // Zarr v3 needs a fill value: GDAL uses NaN for floats and 0 for integers.
@@ -3189,7 +3533,11 @@ fn convention(name: &str, uuid: &str, what: &str) -> Value {
 fn proj_attrs(s: &crate::crs::SpatialRef, attrs: &mut Value) {
     if let Some(code) = s.authority_code() {
         attrs["proj:code"] = json!(code);
-    } else if let Some(pj) = super::wkt::gdal_wkt(s).and_then(|w| crate::drivers::vector::projjson::from_wkt1(&w, None)) {
+    } else if let Some(pj) = super::wkt::gdal_wkt(s)
+        .and_then(|w| crate::drivers::vector::projjson::from_wkt1(&w, None))
+        .or_else(|| s.to_gdal_projjson(false).ok())
+        .or_else(|| s.to_projjson().ok().and_then(|j| serde_json::from_str(&j).ok()))
+    {
         attrs["proj:projjson"] = pj;
     }
 }
@@ -3233,6 +3581,7 @@ fn write_level(
     r: &Raster,
     nodata: Option<f64>,
     compressor: &Compressor,
+    block: Option<&[usize]>,
     band_metadata: &[crate::BandMetadata],
     version: Version,
     conv: Convention,
@@ -3244,6 +3593,11 @@ fn write_level(
         (vec![r.rows, r.cols], vec![r.rows.min(256), r.cols.min(256)], json!([yname, xname]))
     } else {
         (vec![r.bands, r.rows, r.cols], vec![1, r.rows.min(256), r.cols.min(256)], json!(["Band", yname, xname]))
+    };
+    // GDAL's `BLOCKSIZE`, a 0 keeping the default of its dimension.
+    let chunks = match block {
+        Some(b) => b.iter().zip(&chunks).map(|(&n, &d)| if n == 0 { d } else { n }).collect(),
+        None => chunks,
     };
     let colors: Vec<_> = (0..r.bands)
         .map(|i| band_metadata.get(i).and_then(|b| b.color_interp.as_deref()).unwrap_or(if r.bands == 1 { "Gray" } else { "Undefined" }))
@@ -3287,9 +3641,16 @@ fn write_level(
     }
 
     // Coordinates of the pixel centres.
-    let geographic =
-        s.epsg.and_then(|c| crate::crs::SpatialRef::from_epsg(c).ok()).and_then(|c| c.to_wkt()).is_some_and(|w| w.starts_with("GEOGCS"))
-            || super::wkt::gdal_wkt(&s).is_some_and(|w| w.starts_with("GEOGCS"));
+    let is_geog_wkt = |w: String| {
+        let t = w.trim_start();
+        t.starts_with("GEOGCS")
+            || t.starts_with("GEOGCRS")
+            || t.starts_with("GEOGRAPHICCRS")
+            || t.starts_with("GEODCRS")
+            || t.starts_with("GEODETICCRS")
+    };
+    let geographic = s.epsg.and_then(|c| crate::crs::SpatialRef::from_epsg(c).ok()).and_then(|c| c.to_wkt()).is_some_and(is_geog_wkt)
+        || super::wkt::gdal_wkt(&s).is_some_and(is_geog_wkt);
     let xs: Vec<u8> = (0..r.cols).flat_map(|c| (r.x_min + (c as f64 + 0.5) * r.cell_size_x).to_le_bytes()).collect();
     let ys: Vec<u8> = (0..r.rows).flat_map(|row| (r.y_max() - (row as f64 + 0.5) * r.cell_size_y).to_le_bytes()).collect();
     for (dim, n, data, axis) in [(xname, r.cols, xs, "X"), (yname, r.rows, ys, "Y")] {
@@ -3310,7 +3671,7 @@ fn write_level(
         };
         let coord =
             NewArray { shape: &[n], chunks: &[n], data_type: DataType::F64, data: Samples::Le(&data), fill, dims: json!([dim]), attrs };
-        for (file, doc) in write_array(&dir.join(dim), &coord, &(None, Value::Null), version)? {
+        for (file, doc) in write_array(&dir.join(dim), &coord, &(None, Value::Null, None), version)? {
             meta.insert(format!("{prefix}{dim}/{file}"), doc);
         }
     }
@@ -3333,7 +3694,7 @@ fn write_level(
             dims: json!([]),
             attrs: gm,
         };
-        for (file, doc) in write_array(&dir.join("spatial_ref"), &var, &(None, Value::Null), version)? {
+        for (file, doc) in write_array(&dir.join("spatial_ref"), &var, &(None, Value::Null, None), version)? {
             meta.insert(format!("{prefix}spatial_ref/{file}"), doc);
         }
     }
@@ -3416,7 +3777,8 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, compression: O
 /// Writes a raster as a Zarr group (see the module's documentation), with GDAL's creation options
 /// `FORMAT` (`ZARR_V2`, the default, or `ZARR_V3`), `COMPRESS` (`NONE`, `GZIP`, `ZSTD`, and `ZLIB`
 /// in v2; the `compression` argument takes precedence over it) at `ZLIB_LEVEL`, `GZIP_LEVEL` or
-/// `ZSTD_LEVEL` (see [`compressor`]), `GEOREFERENCING_CONVENTION`
+/// `ZSTD_LEVEL` (see [`compressor`]); `BLOSC` and `LZ4` (v2) with their options, and `BLOCKSIZE`
+/// (the chunk size; see the `encode` module); `GEOREFERENCING_CONVENTION`
 /// (`GDAL`, `SPATIAL_PROJ` or `CF`), and terrio's `OVERVIEW_LEVELS` and `OVERVIEW_RESAMPLING`.
 pub(crate) fn write_with(
     r: &Raster,
@@ -3452,6 +3814,12 @@ pub(crate) fn write_with(
     let compression = compression.or(opt("COMPRESS"));
     // Fail on an unknown compression or level before creating anything.
     let compressor = compressor(compression, co, version)?;
+    let mut defaults = vec![r.rows.min(256), r.cols.min(256)];
+    if r.bands > 1 {
+        defaults.insert(0, 1);
+    }
+    let block = encode::block_shape(opt("BLOCKSIZE"), &defaults, r.data_type.size_bytes())?;
+    let block = block.as_deref();
     if memfs::exists(path) {
         return Err(Error::InvalidArgument(format!("{} already exists", path.display())));
     }
@@ -3520,12 +3888,12 @@ pub(crate) fn write_with(
         root["multiscales"] = json!({"layout": layout, "resampling_method": resampling.name()});
     }
     write_group(path, &root, version, &mut meta, "")?;
-    write_level(path, &name, r, nodata, &compressor, band_metadata, version, conv, &mut meta, "")?;
+    write_level(path, &name, r, nodata, &compressor, block, band_metadata, version, conv, &mut meta, "")?;
     for (f, l) in &levels {
         let group = format!("ovr_{f}x");
         let dir = path.join(&group);
         write_group(&dir, &json!({}), version, &mut meta, &format!("{group}/"))?;
-        write_level(&dir, &name, &l.raster, nodata, &compressor, band_metadata, version, conv, &mut meta, &format!("{group}/"))?;
+        write_level(&dir, &name, &l.raster, nodata, &compressor, block, band_metadata, version, conv, &mut meta, &format!("{group}/"))?;
     }
     if version == Version::V2 {
         let consolidated = json!({"metadata": meta, "zarr_consolidated_format": 1});
@@ -3804,6 +4172,143 @@ mod tests {
         assert!(e.contains("a block decompressing to 138 bytes, 256 expected"), "{e}");
     }
 
+    /// Blosc Zstandard streams, one frame a block, decode into their blocks through the thread's
+    /// decoder, from block to block and chunk to chunk; a stream decoding to more or fewer bytes
+    /// than its block is an error.
+    #[test]
+    fn blosc_zstd_streams_decode_into_their_blocks() {
+        // Version 2, Zstandard (compressor 4), unsplit (0x10), unshuffled; blocks of 1000 bytes.
+        let chunk = |blocks: &[Vec<u8>]| {
+            let frames: Vec<Vec<u8>> = blocks.iter().map(|b| zrip::compress(b, 3).unwrap()).collect();
+            let mut src = vec![2, 1, 4 << 5 | 0x10, 1];
+            let nbytes: usize = blocks.iter().map(Vec::len).sum();
+            for v in [nbytes, 1000, 0] {
+                src.extend((v as u32).to_le_bytes());
+            }
+            let mut at = 16 + 4 * frames.len();
+            for f in &frames {
+                src.extend((at as u32).to_le_bytes());
+                at += 4 + f.len();
+            }
+            for f in &frames {
+                src.extend((f.len() as u32).to_le_bytes());
+                src.extend(f);
+            }
+            src
+        };
+        let blocks: Vec<Vec<u8>> = (0..3).map(|k| (0..1000).map(|i| ((i * (k + 3)) % 97 + k * 50) as u8).collect()).collect();
+        for _ in 0..2 {
+            assert_eq!(blosc_decompress(&chunk(&blocks), 3000).unwrap(), blocks.concat());
+        }
+        // The last block of 600 bytes: a leftover block.
+        let tail = vec![blocks[0].clone(), blocks[1][..600].to_vec()];
+        assert_eq!(blosc_decompress(&chunk(&tail), 1600).unwrap(), tail.concat());
+        // One block of 1000 bytes whose frame holds 1001, then one holding 999.
+        let one = |n: usize| {
+            let mut src = chunk(&[vec![5u8; 1000]]);
+            let frame = zrip::compress(&vec![5u8; n], 3).unwrap();
+            src.truncate(20);
+            src.extend((frame.len() as u32).to_le_bytes());
+            src.extend(&frame);
+            src
+        };
+        let e = blosc_decompress(&one(1001), 1000).unwrap_err().to_string();
+        assert!(e.contains("zstd: a chunk decompressing to more than 1000 bytes"), "{e}");
+        let e = blosc_decompress(&one(999), 1000).unwrap_err().to_string();
+        assert!(e.contains("a block decompressing to 999 bytes, 1000 expected"), "{e}");
+        // After frames that failed partway (cut short, or a byte of the block corrupted), the
+        // thread's decoder decodes the next frames to their values.
+        let whole = chunk(&blocks);
+        let first = 20 + 4 * 2 + 4;
+        let corrupted = {
+            let mut src = whole.clone();
+            for b in &mut src[first + 8..] {
+                *b ^= 0x5a;
+            }
+            src
+        };
+        for bad in [&whole[..whole.len() - 7], &corrupted[..]] {
+            assert!(blosc_decompress(bad, 3000).is_err());
+            assert_eq!(blosc_decompress(&whole, 3000).unwrap(), blocks.concat());
+            assert!(zstd_decode(&bad[first..], 3000).is_err());
+            assert_eq!(zstd_decode(&zrip::compress(&blocks[2], 3).unwrap(), 1000).unwrap(), blocks[2]);
+        }
+    }
+
+    /// Windows whose region is already in the window's order (north up, the bands asked one after
+    /// another) are decoded into the window's values in place: missing chunks hold the fill value,
+    /// edge chunks only their part inside the array, and bands asked out of order, repeated or
+    /// with gaps, read through the rearranging path, agree with them.
+    #[test]
+    fn windows_read_in_place_hold_the_fill_and_agree_with_rearranged_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        // 3 bands of 5 x 6 (rows x columns), chunks of 1 x 2 x 4, Int16, fill -9999; chunk (1, 0, 0)
+        // and the edge chunk (2, 2, 1) stored, every other chunk missing.
+        let path = dir.path().join("cube.zarr");
+        std::fs::create_dir_all(&path).unwrap();
+        let zarray = r#"{"zarr_format": 2, "shape": [3, 5, 6], "chunks": [1, 2, 4], "dtype": "<i2",
+            "compressor": null, "fill_value": -9999, "order": "C", "filters": null}"#;
+        std::fs::write(path.join(".zarray"), zarray).unwrap();
+        let value = |b: usize, y: usize, x: usize| (b * 100 + y * 10 + x) as i16;
+        let stored = |b: usize, cy: usize, cx: usize| -> Vec<u8> {
+            (0..2).flat_map(|y| (0..4).map(move |x| (cy * 2 + y, cx * 4 + x))).flat_map(|(y, x)| value(b, y, x).to_le_bytes()).collect()
+        };
+        std::fs::write(path.join("1.0.0"), stored(1, 0, 0)).unwrap();
+        std::fs::write(path.join("2.2.1"), stored(2, 2, 1)).unwrap();
+        let want = |b: usize, y: usize, x: usize| {
+            if (b == 1 && y < 2 && x < 4) || (b == 2 && y >= 4 && x >= 4) { value(b, y, x) } else { -9999 }
+        };
+        let mut r = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+        for (x, y, width, height) in [(0, 0, 6, 5), (1, 1, 4, 4), (3, 0, 2, 5), (5, 4, 1, 1)] {
+            for bands in [vec![1, 2, 3], vec![2, 3], vec![3], vec![3, 1], vec![1, 3], vec![2, 2]] {
+                let w = crate::Window::new(x, y, width, height);
+                let got = r.read_window(w, &crate::WindowOptions { bands: bands.clone(), overview: None }).unwrap();
+                let expected: Vec<i16> = bands
+                    .iter()
+                    .flat_map(|&b| (y..y + height).flat_map(move |yy| (x..x + width).map(move |xx| want(b - 1, yy, xx))))
+                    .collect();
+                assert_eq!(got.raster.data_i16().unwrap(), &expected[..], "window {w:?}, bands {bands:?}");
+            }
+        }
+        // A NaN fill: the missing band holds NaN read in place ([1, 2]) and rearranged ([2, 1]).
+        let path = dir.path().join("nan.zarr");
+        std::fs::create_dir_all(&path).unwrap();
+        let zarray = r#"{"zarr_format": 2, "shape": [2, 3, 4], "chunks": [1, 3, 4], "dtype": "<f4",
+            "compressor": null, "fill_value": "NaN", "order": "C", "filters": null}"#;
+        std::fs::write(path.join(".zarray"), zarray).unwrap();
+        std::fs::write(path.join("0.0.0"), (0..12).flat_map(|i| (i as f32 * 0.5).to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let mut r = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+        for bands in [vec![1, 2], vec![2, 1]] {
+            let got =
+                r.read_window(crate::Window::new(0, 0, 4, 3), &crate::WindowOptions { bands: bands.clone(), overview: None }).unwrap();
+            let v = got.raster.data_f32().unwrap();
+            let (first, second) = v.split_at(12);
+            let (stored, missing) = if bands[0] == 1 { (first, second) } else { (second, first) };
+            assert!(stored.iter().enumerate().all(|(i, x)| *x == i as f32 * 0.5), "{bands:?}: {v:?}");
+            assert!(missing.iter().all(|x| x.is_nan()), "{bands:?}: {v:?}");
+        }
+    }
+
+    /// A window whose region holds more elements than the address space is refused as too large
+    /// before any product of its shape is taken (in 32-bit WebAssembly, two bands far apart of a
+    /// window `Level::read` accepts span such a region).
+    #[test]
+    fn a_window_region_past_the_address_space_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.zarr");
+        std::fs::create_dir_all(&path).unwrap();
+        let side = 1usize << (usize::BITS / 2 + 1);
+        let zarray = format!(
+            r#"{{"zarr_format": 2, "shape": [2, {side}, {side}], "chunks": [1, 1024, 1024], "dtype": "|u1",
+            "compressor": null, "fill_value": 0, "order": "C", "filters": null}}"#
+        );
+        std::fs::write(path.join(".zarray"), zarray).unwrap();
+        let (_, source) = open_node(&Node::local(&path), false).unwrap();
+        let w = crate::Window::new(0, 0, side, side);
+        let e = source.levels[0].read_group(w, &[1, 2], 1, false, None).unwrap_err().to_string();
+        assert!(e.contains("is too large"), "{e}");
+    }
+
     /// Blosc's byte shuffle undone in [`blosc_decompress`]: byte `k` of element `e` is byte
     /// `k * n + e` of the block, for every element size, the bytes past the last whole element
     /// left as they are.
@@ -3847,6 +4352,40 @@ mod tests {
             let (header, _) = open_node(&Node::local(&p), false).unwrap();
             assert_eq!(header.band_color_interp(1), "Alpha");
             assert_eq!(header.band_color_interp(2), "Undefined");
+        }
+    }
+
+    /// A Zarr array reads with Undefined bands, as in GDAL 3.13.3, and a GeoTIFF or COG converted
+    /// from it, streamed or whole, has its first band Gray and the others Undefined, as GDAL's
+    /// `gdal_translate` writes it (GDAL 3.13.3: `Gray` first, for one band and for 3 UInt16
+    /// bands). Values are unchanged.
+    #[test]
+    fn a_converted_zarr_first_band_is_gray() {
+        let dir = tempfile::tempdir().unwrap();
+        for (bands, tile) in [(1usize, None), (1, Some(16u32)), (3, None), (3, Some(16))] {
+            let samples: Vec<u16> = (0..bands * 20 * 20).map(|i| i as u16).collect();
+            let r = common::make_raster(20, 20, bands, RasterData::U16(samples.clone()), common::NO_GEOTRANSFORM, CrsInfo::default(), None)
+                .unwrap();
+            let store = dir.path().join(format!("{bands}-{tile:?}.zarr"));
+            // As GDAL's stores, which have no COLOR_INTERPRETATION unless given.
+            let colors = vec![crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() }; bands];
+            write_with(&r, None, &store, None, &[("FORMAT".into(), "ZARR_V3".into())], &colors).unwrap();
+            let store = store.to_str().unwrap();
+            let header = crate::open_raster_by_window(store).unwrap().header();
+            assert_eq!((1..=bands).map(|b| header.band_color_interp(b)).collect::<Vec<_>>(), vec!["Undefined"; bands]);
+            let expected: Vec<&str> = (0..bands).map(|b| if b == 0 { "Gray" } else { "Undefined" }).collect();
+            for (name, driver) in [("GTiff", RasterDriver::GTiff), ("COG", RasterDriver::Cog)] {
+                let options = crate::RasterWriteOptions { driver: Some(driver), tile_size: tile, ..Default::default() };
+                let streamed = dir.path().join(format!("{bands}-{tile:?}-{name}.tif"));
+                crate::open_raster_by_window(store).unwrap().write(streamed.to_str().unwrap(), &options).unwrap();
+                let whole = dir.path().join(format!("{bands}-{tile:?}-{name}-whole.tif"));
+                crate::write_raster_dataset(&crate::open_raster(store).unwrap(), whole.to_str().unwrap(), &options).unwrap();
+                for path in [&streamed, &whole] {
+                    let back = crate::open_raster(path.to_str().unwrap()).unwrap();
+                    assert_eq!((1..=bands).map(|b| back.band_color_interp(b)).collect::<Vec<_>>(), expected, "{path:?}");
+                    assert_eq!(back.raster.data_u16().unwrap(), samples.as_slice(), "{path:?}");
+                }
+            }
         }
     }
 
@@ -3929,6 +4468,109 @@ mod tests {
         }
     }
 
+    /// `COMPRESS=BLOSC` (with `BLOSC_CNAME`, `BLOSC_CLEVEL`, `BLOSC_SHUFFLE`, `BLOSC_BLOCKSIZE`), `COMPRESS=LZ4`
+    /// and `BLOCKSIZE` write stores that read back as the raster, with the metadata GDAL 3.13.3 writes (the
+    /// shuffle of Zarr v2 as numcodecs' number); a bad value is refused before anything is written.
+    #[test]
+    fn blosc_lz4_and_blocksize_options_write_readable_stores() {
+        let values: Vec<u16> = (0..3 * 90 * 70).map(|i| ((i / 3) % 500) as u16).collect();
+        let r = common::make_raster(70, 90, 3, RasterData::U16(values.clone()), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, co: &[(&str, &str)]| {
+            let p = dir.path().join(format!("{name}.zarr"));
+            let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            write_with(&r, None, &p, None, &co, &[]).map(|()| p)
+        };
+        let meta = |p: &Path, file: &str| -> Value {
+            let name = p.file_stem().unwrap().to_str().unwrap();
+            serde_json::from_slice(&std::fs::read(p.join(name).join(file)).unwrap()).unwrap()
+        };
+        let same = |p: &Path| assert_eq!(read(p).unwrap().raster.data_u16().unwrap(), &values[..], "{}", p.display());
+        let blosc = [("COMPRESS", "BLOSC")];
+        let p = write("default", &blosc).unwrap();
+        assert_eq!(meta(&p, ".zarray")["compressor"], json!({"id": "blosc", "cname": "lz4", "clevel": 5, "shuffle": 1, "blocksize": 0}));
+        assert_eq!(meta(&p, ".zarray")["chunks"], json!([1, 90, 70]));
+        same(&p);
+        for cname in ["blosclz", "lz4", "lz4hc", "zlib", "zstd"] {
+            for shuffle in ["NONE", "BYTE", "BIT"] {
+                for version in ["ZARR_V2", "ZARR_V3"] {
+                    let p = write(
+                        &format!("{cname}{shuffle}{version}"),
+                        &[
+                            ("FORMAT", version),
+                            ("COMPRESS", "blosc"),
+                            ("BLOSC_CNAME", cname),
+                            ("BLOSC_SHUFFLE", shuffle),
+                            ("BLOSC_CLEVEL", "3"),
+                            ("BLOSC_BLOCKSIZE", "4096"),
+                        ],
+                    )
+                    .unwrap();
+                    same(&p);
+                }
+            }
+        }
+        let p = write("v2bit", &[("COMPRESS", "BLOSC"), ("BLOSC_CNAME", "zlib"), ("BLOSC_SHUFFLE", "BIT"), ("BLOSC_CLEVEL", "3")]).unwrap();
+        assert_eq!(meta(&p, ".zarray")["compressor"], json!({"id": "blosc", "cname": "zlib", "clevel": 3, "shuffle": 2, "blocksize": 0}));
+        let p =
+            write("v3", &[("FORMAT", "ZARR_V3"), ("COMPRESS", "BLOSC"), ("BLOSC_SHUFFLE", "NONE"), ("BLOSC_BLOCKSIZE", "8192")]).unwrap();
+        assert_eq!(
+            meta(&p, "zarr.json")["codecs"][1],
+            json!({"name": "blosc", "configuration": {"cname": "lz4", "clevel": 5, "shuffle": "noshuffle", "blocksize": 8192}})
+        );
+        let p = write("v3shuffled", &[("FORMAT", "ZARR_V3"), ("COMPRESS", "BLOSC"), ("BLOSC_SHUFFLE", "BIT")]).unwrap();
+        assert_eq!(meta(&p, "zarr.json")["codecs"][1]["configuration"]["typesize"], 2);
+        // Blosc chunks shrink this raster.
+        let size = |p: &Path| std::fs::read(p.join(p.file_stem().unwrap()).join("0.0.0")).unwrap().len();
+        assert!(size(&write("small", &blosc).unwrap()) < 90 * 70 * 2 / 2);
+        // LZ4 (Zarr v2): numcodecs' LZ4 chunks, the acceleration recorded.
+        let p = write("lz4", &[("COMPRESS", "LZ4"), ("LZ4_ACCELERATION", "4")]).unwrap();
+        assert_eq!(meta(&p, ".zarray")["compressor"], json!({"id": "lz4", "acceleration": 4}));
+        let chunk = std::fs::read(p.join("lz4").join("0.0.0")).unwrap();
+        assert_eq!(u32::from_le_bytes(chunk[..4].try_into().unwrap()) as usize, 90 * 70 * 2);
+        same(&p);
+        // BLOCKSIZE: [Band, Y, X] with several bands, a 0 the default; its overviews take it too.
+        let p = write("chunks", &[("BLOCKSIZE", "2, 40, 0")]).unwrap();
+        assert_eq!(meta(&p, ".zarray")["chunks"], json!([2, 40, 70]));
+        same(&p);
+        let p = write("chunks3", &[("FORMAT", "ZARR_V3"), ("BLOCKSIZE", "3,100,64"), ("OVERVIEW_LEVELS", "2")]).unwrap();
+        assert_eq!(meta(&p, "zarr.json")["chunk_grid"]["configuration"]["chunk_shape"], json!([3, 100, 64]));
+        same(&p);
+        // A 0 is the array's size: on one row, `0,5000000` is a chunk of one row, as in GDAL.
+        let row = common::make_raster(40, 1, 1, RasterData::U8(vec![7; 40]), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let p = dir.path().join("row.zarr");
+        write_with(&row, None, &p, None, &[("BLOCKSIZE".into(), "0,5000000".into())], &[]).unwrap();
+        assert_eq!(meta(&p, ".zarray")["chunks"], json!([1, 5_000_000]));
+        assert_eq!(read(&p).unwrap().raster.data_u8().unwrap(), &[7u8; 40][..]);
+        // Refused before anything is written.
+        for co in [
+            vec![("COMPRESS", "BLOSC"), ("BLOSC_CNAME", "snappy")],
+            vec![("COMPRESS", "BLOSC"), ("BLOSC_CLEVEL", "10")],
+            vec![("COMPRESS", "BLOSC"), ("BLOSC_SHUFFLE", "x")],
+            // The levels of the other codecs are checked too.
+            vec![("COMPRESS", "BLOSC"), ("ZSTD_LEVEL", "99")],
+            vec![("COMPRESS", "LZ4"), ("ZLIB_LEVEL", "x")],
+            vec![("COMPRESS", "LZ4"), ("LZ4_ACCELERATION", "0")],
+            vec![("COMPRESS", "LZ4"), ("FORMAT", "ZARR_V3")],
+            vec![("COMPRESS", "LZMA")],
+            vec![("BLOCKSIZE", "100,70")],
+            vec![("BLOCKSIZE", "1,100,x")],
+        ] {
+            assert!(write("bad", &co).is_err(), "{co:?}");
+            assert!(!dir.path().join("bad.zarr").exists());
+        }
+    }
+
+    /// Chunks written at once are bounded by their bytes: a chunk of 1 GiB (the most `BLOCKSIZE` gives) goes alone.
+    #[test]
+    fn large_chunks_are_written_in_small_batches() {
+        assert_eq!(chunks_in_flight(2 << 30), 1);
+        assert_eq!(chunks_in_flight(512 << 20), 2);
+        assert_eq!(chunks_in_flight(2 * 128 * 1024), 4096);
+        assert_eq!(chunks_in_flight(0), 1 << 30);
+        assert_eq!(chunks_in_flight(usize::MAX), 1);
+    }
+
     /// ZLIB and GZIP chunks are standard zlib streams and gzip members (read here by flate2, not
     /// by terrio's reader); a chunk past the array's edge holds the fill value beyond the edge,
     /// and the chunks inside hold the samples in C order.
@@ -3966,6 +4608,123 @@ mod tests {
             }
             assert_eq!(read(&p).unwrap().raster.data_u16().unwrap(), &values[..]);
         }
+    }
+
+    /// zlib streams and gzip members (any optional header field) decode as flate2 decodes them, at
+    /// every level (stored blocks included); a zlib stream whose Adler-32, or a gzip member whose
+    /// CRC-32, size or header CRC-16, does not match its data, a stream decoding to more than its
+    /// chunk, or a member cut short is an error; what follows a chunk's first gzip member is left
+    /// unread, and empty streams decode to an empty chunk.
+    #[test]
+    fn deflate_streams_decode_as_flate2_and_checksums_are_checked() {
+        use std::io::Write;
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 27) as u8 ^ (i / 512) as u8).collect();
+        for level in [0, 1, 6, 9] {
+            let level = flate2::Compression::new(level);
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), level);
+            z.write_all(&data).unwrap();
+            let z = z.finish().unwrap();
+            assert_eq!(decompress(&Codec::Zlib, z.clone(), data.len()).unwrap(), data);
+            let mut adler = z.clone();
+            *adler.last_mut().unwrap() ^= 1;
+            assert!(decompress(&Codec::Zlib, adler, data.len()).is_err());
+            let e = decompress(&Codec::Zlib, z, data.len() - 1).unwrap_err().to_string();
+            assert!(e.contains("decompressing to more than 199999 bytes"), "{e}");
+            // Every optional field but the header's CRC-16, and at level 9 none.
+            let mut header = flate2::GzBuilder::new().filename("chunk").comment("c").extra(vec![1, 2, 3]);
+            if level.level() == 9 {
+                header = flate2::GzBuilder::new();
+            }
+            let mut g = header.write(Vec::new(), level);
+            g.write_all(&data).unwrap();
+            let g = g.finish().unwrap();
+            assert_eq!(decompress(&Codec::Gzip, g.clone(), data.len()).unwrap(), data);
+            let n = g.len();
+            for at in [n - 8, n - 1] {
+                let mut bad = g.clone();
+                bad[at] ^= 1;
+                // Read again by flate2, which finds the trailer wrong.
+                let e = decompress(&Codec::Gzip, bad, data.len()).unwrap_err().to_string();
+                assert!(e.contains("gzip: a chunk: corrupt gzip stream"), "{e}");
+            }
+            assert!(decompress(&Codec::Gzip, g[..12].to_vec(), data.len()).is_err());
+        }
+        // A header with a CRC-16 field (FHCRC): the low 16 bits of the CRC-32 of the header before
+        // it, checked (flate2 writes none, so the flag and the field are added here); a wrong one
+        // is an error.
+        let mut g = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        g.write_all(&data).unwrap();
+        let g = g.finish().unwrap();
+        let mut head = g[..10].to_vec();
+        head[3] |= 0x02;
+        let crc16 = (zlib_rs::crc32::crc32(0, &head) & 0xffff) as u16;
+        let hcrc = |crc: u16| [&head[..], &crc.to_le_bytes(), &g[10..]].concat();
+        assert_eq!(decompress(&Codec::Gzip, hcrc(crc16), data.len()).unwrap(), data);
+        assert!(decompress(&Codec::Gzip, hcrc(crc16 ^ 1), data.len()).is_err());
+        // Empty streams into an empty chunk.
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&[]).unwrap();
+        assert_eq!(decompress(&Codec::Zlib, z.finish().unwrap(), 0).unwrap(), Vec::<u8>::new());
+        assert_eq!(decompress(&Codec::Zlib, vec![0x78, 0x9c, 0x03, 0, 0, 0, 0, 1], 0).unwrap(), Vec::<u8>::new());
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(&[]).unwrap();
+        assert_eq!(decompress(&Codec::Gzip, e.finish().unwrap(), 0).unwrap(), Vec::<u8>::new());
+        // A chunk of the magic bytes and method alone, or cut inside its header, is an error.
+        for n in [3, 4, 9, 11] {
+            assert!(decompress(&Codec::Gzip, g[..n].to_vec(), data.len()).is_err(), "{n} bytes");
+        }
+        // Reserved header flags are an error, as in flate2.
+        let mut reserved = g.clone();
+        reserved[3] |= 0x20;
+        let e = decompress(&Codec::Gzip, reserved, data.len()).unwrap_err().to_string();
+        assert!(e.contains("reserved flags"), "{e}");
+        // What follows the first member (padding, or a second member) is left unread, as flate2's
+        // reader left it, whatever the length of the member and the padding.
+        let member = |n: usize| {
+            let mut g = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            g.write_all(&data[..n]).unwrap();
+            g.finish().unwrap()
+        };
+        for n in [0, 1, 7, 100, 1000, 65_537, data.len()] {
+            let one = member(n);
+            for pad in 0..20 {
+                let chunk = [one.clone(), vec![0u8; pad]].concat();
+                assert_eq!(decompress(&Codec::Gzip, chunk, data.len()).unwrap(), data[..n], "{n} bytes, {pad} after");
+            }
+            let two = [one.clone(), member(1000)].concat();
+            assert_eq!(decompress(&Codec::Gzip, two, data.len()).unwrap(), data[..n], "{n} bytes, then a member");
+            // The member's own trailer is checked, not bytes after it.
+            let mut bad = one.clone();
+            let crc = bad.len() - 8;
+            bad[crc] ^= 1;
+            assert!(decompress(&Codec::Gzip, [bad.clone(), vec![0xaa; 8]].concat(), data.len()).is_err(), "{n} bytes");
+            // Nor when the bytes after it are a valid trailer for the member's data.
+            let good = one[one.len() - 8..].to_vec();
+            assert!(decompress(&Codec::Gzip, [bad, good.clone()].concat(), data.len()).is_err(), "{n} bytes, valid trailer after");
+            // Nor when a valid trailer ends k = 4..8 bytes after the member's own: the decoder reads
+            // at most 3 bytes past the member's CRC-32.
+            for k in 4..=8 {
+                let mut own = good.clone();
+                own[..k].iter_mut().for_each(|b| *b ^= 1);
+                own[k..].copy_from_slice(&good[..8 - k]);
+                let chunk = [&one[..one.len() - 8], &own, &good[8 - k..]].concat();
+                assert_eq!(chunk[chunk.len() - 8..], good[..], "{n} bytes, k = {k}");
+                assert!(decompress(&Codec::Gzip, chunk, data.len()).is_err(), "{n} bytes, trailer {k} bytes later");
+            }
+        }
+        // A zlib stream cut short of its data: a truncated stream, the output not full.
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&data).unwrap();
+        let z = z.finish().unwrap();
+        let e = decompress(&Codec::Zlib, z[..z.len() / 2].to_vec(), data.len()).unwrap_err().to_string();
+        assert!(e.contains("zlib: a chunk: a truncated stream") && !e.contains("more than"), "{e}");
+        // A zlib stream cut inside its Adler-32 when its data fill the chunk: a truncated stream.
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&data).unwrap();
+        let mut z = z.finish().unwrap();
+        z.truncate(z.len() - 2);
+        let e = decompress(&Codec::Zlib, z, data.len()).unwrap_err().to_string();
+        assert!(e.contains("zlib: a chunk decompressing to more than 200000 bytes, or a stream cut short"), "{e}");
     }
 
     #[test]
@@ -4173,6 +4932,111 @@ mod tests {
         out
     }
 
+    /// A store without georeferencing spans `(0, 0)` to `(width, height)`, as an ungeoreferenced
+    /// GeoTIFF does, and is copied to a GeoTIFF a strip of rows at a time, strips aligned to its
+    /// chunk rows, without a geotransform (GDAL 3.13.3's `gdal_translate` writes none); an output
+    /// inside the store counts as replacing it.
+    #[test]
+    fn an_ungeoreferenced_store_is_copied_by_strips_without_a_geotransform() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("plain.zarr");
+        std::fs::create_dir_all(&p).unwrap();
+        let (cols, rows) = (40usize, 70usize);
+        std::fs::write(
+            p.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [70, 40], "data_type": "uint16",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16, 16]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "dimension_names": ["y", "x"]}"#,
+        )
+        .unwrap();
+        let value = |y: usize, x: usize| (y * cols + x) as u16;
+        for cy in 0..rows.div_ceil(16) {
+            std::fs::create_dir_all(p.join(format!("c/{cy}"))).unwrap();
+            for cx in 0..cols.div_ceil(16) {
+                let chunk: Vec<u8> = (0..16 * 16)
+                    .flat_map(|i| {
+                        let (y, x) = (cy * 16 + i / 16, cx * 16 + i % 16);
+                        (if y < rows && x < cols { value(y, x) } else { 0 }).to_le_bytes()
+                    })
+                    .collect();
+                std::fs::write(p.join(format!("c/{cy}/{cx}")), chunk).unwrap();
+            }
+        }
+        let name = p.to_str().unwrap();
+        let expected: Vec<u16> = (0..rows).flat_map(|y| (0..cols).map(move |x| value(y, x))).collect();
+
+        // Named as GDAL names stores, too.
+        assert!(crate::open_raster_by_window(&format!("ZARR:\"{name}\"")).is_some_and(|r| r.reads_by_window()));
+        let mut r = crate::open_raster_by_window(name).expect("a Zarr store is read by window");
+        assert!(r.reads_by_window() && !r.geotransform_present());
+        assert_eq!(r.row_alignment(), Some(16));
+        let h = r.header();
+        assert_eq!((h.raster.x_min, h.raster.y_min, h.raster.cell_size_x, h.raster.cell_size_y), (0.0, 0.0, 1.0, 1.0));
+        // Read whole, too.
+        let whole = crate::open_raster(name).unwrap();
+        assert_eq!(
+            (whole.raster.x_min, whole.raster.y_min, whole.raster.y_max(), whole.geotransform_present),
+            (0.0, 0.0, rows as f64, Some(false))
+        );
+
+        let out = dir.path().join("copy.tif");
+        let mut options = crate::RasterWriteOptions { compression: Some("DEFLATE".into()), tile_size: Some(16), ..Default::default() };
+        r.keep_unreferenced(&mut options, out.to_str().unwrap());
+        r.write(out.to_str().unwrap(), &options).unwrap();
+        let copy = crate::open_raster(out.to_str().unwrap()).unwrap();
+        assert_eq!(copy.geotransform_present, Some(false));
+        assert_eq!(copy.raster.data_u16().unwrap(), expected.as_slice());
+
+        // An output inside the store counts as replacing it.
+        assert!(crate::ops::strips::overwrites(&p.join("inside.tif").to_string_lossy(), &r.input_paths().unwrap()));
+
+        // Strips of a sharded store are aligned to the inner chunks it reads alone, not its shards.
+        let sharded = dir.path().join("sharded.zarr");
+        std::fs::create_dir_all(&sharded).unwrap();
+        std::fs::write(
+            sharded.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [16, 8], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "sharding_indexed", "configuration": {"chunk_shape": [2, 8],
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_location": "end"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(crate::open_raster_by_window(sharded.to_str().unwrap()).unwrap().row_alignment(), Some(2));
+
+        // A group of two arrays named by the group is left to the whole read, as it was: a copy
+        // by strips would write the list of its arrays its whole read does not give. Each of its
+        // arrays is copied by strips.
+        let group = dir.path().join("group.zarr");
+        for array in ["a", "b"] {
+            std::fs::create_dir_all(group.join(array)).unwrap();
+            std::fs::copy(p.join("zarr.json"), group.join(array).join("zarr.json")).unwrap();
+        }
+        std::fs::write(group.join("zarr.json"), r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#).unwrap();
+        assert!(crate::open_raster_by_window(group.to_str().unwrap()).is_none());
+        let mut a = crate::open_raster_by_window(group.join("a").to_str().unwrap()).unwrap();
+        assert!(a.reads_by_window());
+        let out = dir.path().join("a.tif");
+        a.write(out.to_str().unwrap(), &Default::default()).unwrap();
+        let copy = crate::open_raster(out.to_str().unwrap()).unwrap();
+        assert!(!copy.raster.metadata.iter().any(|(k, _)| k.starts_with("SUBDATASET_")), "{:?}", copy.raster.metadata);
+
+        // An array whose chunk shape lacks dimensions is refused when read, not by a panic.
+        let ranks = dir.path().join("ranks.zarr");
+        std::fs::create_dir_all(&ranks).unwrap();
+        std::fs::write(
+            ranks.join(".zarray"),
+            r#"{"zarr_format": 2, "shape": [2, 2], "chunks": [], "dtype": "<u2", "compressor": null, "fill_value": 0, "order": "C", "filters": null}"#,
+        )
+        .unwrap();
+        let mut r = crate::open_raster_by_window(ranks.to_str().unwrap()).unwrap();
+        assert_eq!(r.row_alignment(), None);
+        let error = r.write(dir.path().join("ranks.tif").to_str().unwrap(), &Default::default()).unwrap_err();
+        assert!(error.to_string().contains("differ in rank"), "{error}");
+    }
+
     /// A read keeps the chunks it covers in part while its elements take at most a quarter of the
     /// cache, and none of those it covers whole; a larger read keeps none.
     #[test]
@@ -4201,7 +5065,9 @@ mod tests {
         read_region(&a, &[10, 10], &[40, 40]).unwrap();
         assert!(kept(&a, 0, 0) && kept(&a, 3, 1));
         assert!(!kept(&a, 1, 1) && !kept(&a, 2, 2));
-        // 126 x 126 elements (31752 bytes, more than 16 KiB): none kept.
+        // 126 x 126 elements (31752 bytes, more than 16 KiB): none kept (by an array open alone:
+        // one open at the same time would share the chunks the first kept).
+        drop(a);
         let a = read_array(&Node::local(&p)).unwrap();
         read_region(&a, &[1, 1], &[126, 126]).unwrap();
         assert!((0..64).all(|i| !kept(&a, i / 8, i % 8)));
@@ -4258,6 +5124,220 @@ mod tests {
         let a = read_array(&Node::local(&p)).unwrap();
         read_region(&a, &[256, 256], &[1536, 4096]).unwrap();
         assert!(crate::block_cache::contains(a.cache.0, 0, 0) && !crate::block_cache::contains(a.cache.0, 16 + 1, 0));
+    }
+
+    /// The arrays open at once of one local array share their kept chunks: a chunk one decoded is
+    /// placed from memory by the others, whose values are those of a read of their own, a chunk
+    /// whose file changed since is read anew, an array with another metadata document keeps its
+    /// own, and the chunks are dropped with the last of them.
+    #[test]
+    fn arrays_open_at_once_share_their_kept_chunks() {
+        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shared.zarr");
+        std::fs::create_dir_all(p.join("c/0")).unwrap();
+        let meta = |fill: u8| {
+            format!(
+                r#"{{"zarr_format": 3, "node_type": "array", "shape": [8, 16], "data_type": "uint8",
+                "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [8, 8]}}}},
+                "chunk_key_encoding": {{"name": "default", "configuration": {{"separator": "/"}}}}, "fill_value": {fill},
+                "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}]}}"#
+            )
+        };
+        std::fs::write(p.join("zarr.json"), meta(0)).unwrap();
+        // A chunk file of `v`, stamped as modified `secs` seconds after the epoch's tick below.
+        let write = |x: usize, v: u8, secs: u64| {
+            let f = std::fs::File::create(p.join(format!("c/0/{x}"))).unwrap();
+            std::io::Write::write_all(&mut &f, &[v; 64]).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + secs)).unwrap();
+        };
+        write(0, 7, 0);
+        write(1, 9, 0);
+        let node = Node::local(&p);
+        let (a, b) = (read_array(&node).unwrap(), read_array(&node).unwrap());
+        assert_eq!(a.cache.0, b.cache.0, "one handle for the arrays open of the same document");
+        // A window over part of both chunks: the first array keeps them, the second has them.
+        let (start, shape) = (&[2usize, 4][..], &[4usize, 8][..]);
+        let row = |l: u8, r: u8| [[l; 4], [r; 4]].concat();
+        assert_eq!(read_region(&a, start, shape).unwrap(), row(7, 9).repeat(4));
+        assert!(crate::block_cache::contains(b.cache.0, 0, 0) && crate::block_cache::contains(b.cache.0, 1, 0));
+        assert_eq!(read_region(&b, start, shape).unwrap(), row(7, 9).repeat(4));
+        // A chunk rewritten since (modified later) does not match the stamp it was kept with: the
+        // second array reads it anew and replaces the shared entry, which the first then places,
+        // its stamp being the file's.
+        write(1, 5, 10);
+        assert_eq!(read_region(&b, start, shape).unwrap(), row(7, 5).repeat(4));
+        assert_eq!(read_region(&a, start, shape).unwrap(), row(7, 5).repeat(4));
+        // Another metadata document, another handle; the chunks go with the last of the arrays.
+        std::fs::write(p.join("zarr.json"), meta(1)).unwrap();
+        // (a store keeps the documents it read: a new one reads the changed document)
+        let other = read_array(&Node::local(&p)).unwrap();
+        assert_ne!(other.cache.0, a.cache.0);
+        let id = a.cache.0;
+        drop(a);
+        assert!(crate::block_cache::contains(id, 0, 0), "kept while an array of the handle is open");
+        drop(b);
+        assert!(!crate::block_cache::contains(id, 0, 0) && !crate::block_cache::contains(id, 1, 0));
+        assert_eq!(read_array(&Node::local(&p)).unwrap().cache.0, other.cache.0);
+    }
+
+    /// A shard rewritten with another layout is read by every array open at once through its new
+    /// index: an array that kept the old index re-reads it, and never keeps for the others what
+    /// the old index decoded from the new file.
+    #[test]
+    fn a_shard_rewritten_in_another_layout_is_read_through_its_new_index() {
+        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shard.zarr");
+        std::fs::create_dir_all(p.join("c/0")).unwrap();
+        std::fs::write(
+            p.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [2, 8], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "sharding_indexed", "configuration": {"chunk_shape": [1, 8],
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_location": "end"}}]}"#,
+        )
+        .unwrap();
+        // Two inner chunks of 8 bytes: rows 0 and 1 in the shard's order `first`, then the index.
+        let write = |rows: [(u8, u64); 2], secs: u64| {
+            let mut shard: Vec<u8> = Vec::new();
+            let mut index = [(0u64, 0u64); 2];
+            for (value, row) in rows.iter() {
+                index[*row as usize] = (shard.len() as u64, 8);
+                shard.extend_from_slice(&[*value; 8]);
+            }
+            for (o, l) in index {
+                shard.extend_from_slice(&o.to_le_bytes());
+                shard.extend_from_slice(&l.to_le_bytes());
+            }
+            let f = std::fs::File::create(p.join("c/0/0")).unwrap();
+            std::io::Write::write_all(&mut &f, &shard).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + secs)).unwrap();
+        };
+        write([(1, 0), (2, 1)], 0);
+        let node = Node::local(&p);
+        let (a, b) = (read_array(&node).unwrap(), read_array(&node).unwrap());
+        // Row 0 only: the first array keeps its inner chunk, and the shard's index.
+        assert_eq!(read_region(&a, &[0, 2], &[1, 4]).unwrap(), [1u8; 4]);
+        // Rewritten with the rows swapped in the file: row 0 is 7s, row 1 is 9s, the same size.
+        write([(9, 1), (7, 0)], 10);
+        // Row 1, which the first array has not kept, is decoded through the index of the new shard.
+        assert_eq!(read_region(&a, &[1, 2], &[1, 4]).unwrap(), [9u8; 4], "the array that kept the old index");
+        assert_eq!(read_region(&b, &[0, 2], &[2, 4]).unwrap(), [[7u8; 4], [9; 4]].concat(), "the array that did not");
+    }
+
+    /// An array keeps and places the chunks it read whatever the age of their file, as before
+    /// arrays shared them; another array places them only from a file changed at least 2 seconds
+    /// before it was read and still as it was: a file system's timestamps may not tell a later
+    /// change within their tick from it.
+    #[test]
+    fn a_chunk_modified_just_now_is_kept_by_its_array_only() {
+        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("fresh.zarr");
+        std::fs::create_dir_all(p.join("c/0")).unwrap();
+        std::fs::write(
+            p.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [8, 16], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
+        )
+        .unwrap();
+        std::fs::write(p.join("c/0/0"), [3u8; 64]).unwrap();
+        std::fs::write(p.join("c/0/1"), [4u8; 64]).unwrap();
+        // The node settles files after 2 seconds, so the files just written are not settled yet.
+        let node = Node::local_with_settle(&p, std::time::Duration::from_secs(2));
+        let (a, b) = (read_array(&node).unwrap(), read_array(&node).unwrap());
+        let window = (&[2usize, 4][..], &[4usize, 8][..]);
+        let row = |l: u8, r: u8| [[l; 4], [r; 4]].concat().repeat(4);
+        assert_eq!(read_region(&a, window.0, window.1).unwrap(), row(3, 4));
+        assert!(crate::block_cache::contains(a.cache.0, 0, 0), "kept by the array that read it, as on a settled file");
+        assert_eq!(read_region(&a, window.0, window.1).unwrap(), row(3, 4));
+        // Rewritten in the same tick, the same size: the array that read it still has it kept, the
+        // other, which cannot tell the file from the one it kept, reads the file.
+        std::fs::write(p.join("c/0/0"), [6u8; 64]).unwrap();
+        assert_eq!(read_region(&b, window.0, window.1).unwrap(), row(6, 4));
+        assert_eq!(node.stamp("c/0/0"), None);
+    }
+
+    /// Two directories whose names differ only in bytes that are not UTF-8 are two stores: their
+    /// arrays do not share a handle (nor chunks) whatever their names look like in a message.
+    #[cfg(unix)]
+    #[test]
+    fn directories_named_with_different_invalid_utf8_do_not_share_chunks() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let meta = r#"{"zarr_format": 3, "node_type": "array", "shape": [8, 8], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#;
+        let store = |byte: u8| {
+            let p = dir.path().join(std::ffi::OsStr::from_bytes(&[b's', byte, b'.', b'z']));
+            std::fs::create_dir_all(p.join("c/0")).unwrap();
+            std::fs::write(p.join("zarr.json"), meta).unwrap();
+            std::fs::write(p.join("c/0/0"), [byte; 64]).unwrap();
+            p
+        };
+        let (p1, p2) = (store(0x80), store(0x81));
+        assert_eq!(p1.display().to_string(), p2.display().to_string(), "the names look alike");
+        let (a, b) = (read_array(&Node::local(&p1)).unwrap(), read_array(&Node::local(&p2)).unwrap());
+        assert_ne!(a.cache.0, b.cache.0, "one handle for two stores");
+        assert_eq!(read_region(&a, &[2, 2], &[2, 2]).unwrap(), [0x80u8; 4]);
+        assert_eq!(read_region(&b, &[2, 2], &[2, 2]).unwrap(), [0x81u8; 4]);
+    }
+
+    /// A dataset per thread over one local array reads what one reader does, the chunks being
+    /// decoded and kept by whichever thread comes first.
+    #[test]
+    fn a_dataset_per_thread_reads_the_values_of_one_reader() {
+        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("threads.zarr");
+        std::fs::create_dir_all(p.join("c/0")).unwrap();
+        std::fs::write(
+            p.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [4, 64, 64], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 16, 16]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]}"#,
+        )
+        .unwrap();
+        for b in 0..4usize {
+            for y in 0..4usize {
+                std::fs::create_dir_all(p.join(format!("c/{b}/{y}"))).unwrap();
+                for x in 0..4usize {
+                    let chunk: Vec<u8> = (0..256).map(|i| (b * 61 + y * 17 + x * 5 + i) as u8).collect();
+                    std::fs::write(p.join(format!("c/{b}/{y}/{x}")), chunk).unwrap();
+                }
+            }
+        }
+        let windows: Vec<[usize; 2]> = (0..12).map(|i| [(i * 5) % 40 + 3, (i * 11) % 40 + 7]).collect();
+        let read = |a: &Array, w: &[usize; 2]| read_region(a, &[0, w[0], w[1]], &[4, 20, 20]).unwrap();
+        let alone: Vec<Vec<u8>> = {
+            let a = read_array(&Node::local(&p)).unwrap();
+            windows.iter().map(|w| read(&a, w)).collect()
+        };
+        crate::block_cache::clear();
+        let threads: Vec<Vec<Vec<u8>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|t| {
+                    let (p, windows) = (&p, &windows);
+                    s.spawn(move || {
+                        let a = read_array(&Node::local(p)).unwrap();
+                        windows.iter().skip(t).step_by(4).map(|w| read(&a, w)).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (t, got) in threads.iter().enumerate() {
+            for (k, values) in got.iter().enumerate() {
+                assert_eq!(values, &alone[t + 4 * k], "window {}", t + 4 * k);
+            }
+        }
     }
 
     /// Chunks stored in Fortran order (v2, little- and big-endian) and transposed (v3: by the
@@ -4754,7 +5834,7 @@ mod tests {
         );
         let mut opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::Zarr), ..Default::default() };
         opts.creation_options.push(("FORMAT".into(), "ZARR_V3".into()));
-        opts.creation_options.push(("BLOCKSIZE".into(), "16".into()));
+        opts.creation_options.push(("BLOCKSIZE".into(), "16,16".into()));
         crate::write_raster_dataset(&ds, zarr_path.to_str().unwrap(), &opts).unwrap();
 
         let mut lazy = crate::LazyRaster::open(zarr_path.to_str().unwrap()).unwrap();
@@ -4779,5 +5859,44 @@ mod tests {
         // Uncancelled sampled read still succeeds and preserves sparse chunk selection.
         let ok = lazy.read_sampled_with_cancel(&cols, &rows, &crate::WindowOptions::default(), None).unwrap();
         assert!(ok.is_some());
+    }
+
+    #[test]
+    fn custom_wkt2_geographic_crs_preserves_geozarr_projjson_and_cf_axes() {
+        let dir = tempfile::tempdir().unwrap();
+        let wkt2 = concat!(
+            r#"GEOGCRS["Custom Sphere","#,
+            r#"DATUM["Custom Sphere Datum",ELLIPSOID["Sphere",6371000,0,LENGTHUNIT["metre",1]]],"#,
+            r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"CS[ellipsoidal,2],"#,
+            r#"AXIS["geodetic latitude (Lat)",north,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"AXIS["geodetic longitude (Lon)",east,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]]]"#,
+        );
+        let cfg = crate::raster::RasterConfig {
+            cols: 4,
+            rows: 4,
+            bands: 1,
+            data_type: DataType::F32,
+            crs: crate::raster::CrsInfo { epsg: None, wkt: Some(wkt2.into()), proj4: None },
+            ..Default::default()
+        };
+        let ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::F32(vec![1.0; 16])).unwrap(), false);
+
+        let sp_path = dir.path().join("sp.zarr");
+        let mut sp_opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::Zarr), ..Default::default() };
+        sp_opts.creation_options.push(("FORMAT".into(), "ZARR_V3".into()));
+        sp_opts.creation_options.push(("GEOREFERENCING_CONVENTION".into(), "SPATIAL_PROJ".into()));
+        crate::write_raster_dataset(&ds, sp_path.to_str().unwrap(), &sp_opts).unwrap();
+        let sp_meta: Value = serde_json::from_str(&std::fs::read_to_string(sp_path.join("sp/zarr.json")).unwrap()).unwrap();
+        assert!(sp_meta["attributes"].get("proj:projjson").is_some(), "expected proj:projjson in {sp_meta}");
+
+        let cf_path = dir.path().join("cf.zarr");
+        let mut cf_opts = crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::Zarr), ..Default::default() };
+        cf_opts.creation_options.push(("FORMAT".into(), "ZARR_V3".into()));
+        cf_opts.creation_options.push(("GEOREFERENCING_CONVENTION".into(), "CF".into()));
+        crate::write_raster_dataset(&ds, cf_path.to_str().unwrap(), &cf_opts).unwrap();
+        let x_meta: Value = serde_json::from_str(&std::fs::read_to_string(cf_path.join("x/zarr.json")).unwrap()).unwrap();
+        assert_eq!(x_meta["attributes"]["standard_name"], "longitude", "{x_meta}");
+        assert_eq!(x_meta["attributes"]["units"], "degrees_east", "{x_meta}");
     }
 }

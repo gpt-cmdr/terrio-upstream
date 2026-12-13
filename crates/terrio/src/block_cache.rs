@@ -23,7 +23,12 @@
 //! 3.13.3's multi-threaded read of a whole image skips its block cache (`GDAL_NUM_THREADS` above 1,
 //! for the codecs it decodes in threads; a single-threaded GDAL read keeps them, terrio keeps none
 //! whatever its thread count and codec): its output holds every chunk, and keeping them too would
-//! double the read's memory. A multi-chunk whole-mask read likewise keeps no newly decoded chunks.
+//! double the read's memory. A multi-chunk whole-mask read likewise keeps no newly decoded chunks,
+//! and nor does a GeoTIFF or COG written from a GeoTIFF read in place ([`crate::LazyRaster::write`],
+//! `convert`) when it reads its strips as whole rows of the source's blocks, which reads each chunk
+//! once. A copy whose row of blocks is too large to bound a strip (a very wide image), or of a
+//! source read through another driver (a VRT), keeps its chunks, as does a copied mask, whose
+//! blocks need not line up with the strips.
 //! An 8-bit CMYK image, which GDAL reads through its RGBA bands, keeps its chunks.
 //!
 //! An open Zarr array (each
@@ -33,7 +38,11 @@
 //! tile of a grid shares, or along a band dimension), and none of those it covers whole, even when a
 //! later window overlapping it reads them again. A read whose decoded values take more than a
 //! quarter of that share (or of the cache, when smaller) keeps none (a decimated read: the values of
-//! the window it samples).
+//! the window it samples). The arrays open at once on one local array share that budget and
+//! the chunks kept in it (a dataset per thread decodes each chunk once between them): a
+//! chunk another array kept is placed only while its file is as it was and was settled (changed at
+//! least 2 seconds before it was read), and an array always places the chunks it kept itself. Arrays
+//! of other stores keep their own.
 //!
 //! The cache holds at most [`max_bytes`] bytes of decoded samples (and a small fixed overhead per
 //! chunk), dropping the least recently used chunks first. A chunk larger than the cache is not
@@ -227,6 +236,32 @@ pub fn set_max_bytes(bytes: u64) {
     drop(evicted);
 }
 
+thread_local! {
+    /// Whether the GeoTIFF reads of this thread keep the chunks they decode out of the cache
+    /// ([`read_once`]).
+    static READ_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, the GeoTIFF reads it makes on this thread keeping the chunks they decode out of the
+/// cache (they still take the chunks it holds): for a copy that reads each chunk of a file once
+/// (strips of whole rows of blocks), whose chunks the cache would hold for no later read, in
+/// memory the copy needs.
+pub(crate) fn read_once<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READ_ONCE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(READ_ONCE.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether this thread's reads keep their chunks out of the cache ([`read_once`]).
+pub(crate) fn reading_once() -> bool {
+    READ_ONCE.with(std::cell::Cell::get)
+}
+
 /// Drops every cached chunk, giving their memory back. Readers decode the chunks they need again.
 pub fn clear() {
     CLEAR_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -242,6 +277,10 @@ pub fn clear() {
 pub(crate) struct CachedChunk {
     pub samples: DecodingResult,
     pub dims: (usize, usize),
+    /// What identifies the file a Zarr chunk was decoded from as it was then (0: nothing does),
+    /// and the open array that kept it.
+    pub stamp: u64,
+    pub owner: u64,
     /// The first of a GRIB band's rows the chunk holds: 0 for a band kept whole.
     #[cfg(feature = "grib")]
     pub first_row: usize,
@@ -253,6 +292,8 @@ impl CachedChunk {
         Self {
             samples,
             dims,
+            stamp: 0,
+            owner: 0,
             #[cfg(feature = "grib")]
             first_row: 0,
         }
@@ -811,6 +852,20 @@ pub(crate) fn insert_within(handle: u64, ifd: usize, chunk: u32, samples: Decodi
     let mut evicted = Vec::new();
     {
         cache().insert_within_evicting(handle, ifd, chunk, CachedChunk::new(samples, dims), most, &mut evicted);
+    }
+    drop(evicted);
+}
+
+/// [`insert_within`] for a Zarr chunk decoded from a file with `stamp` by the array `owner`.
+pub(crate) fn insert_stamped(handle: u64, ifd: usize, chunk: u32, samples: DecodingResult, (owner, stamp): (u64, u64), most: u64) {
+    if max_bytes() == 0 {
+        return;
+    }
+    let len = samples_bytes(&samples);
+    let mut evicted = Vec::new();
+    {
+        let value = CachedChunk { stamp, owner, ..CachedChunk::new(samples, (len, 1)) };
+        cache().insert_within_evicting(handle, ifd, chunk, value, most, &mut evicted);
     }
     drop(evicted);
 }
