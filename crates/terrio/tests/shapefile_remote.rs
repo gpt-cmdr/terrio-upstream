@@ -27,6 +27,9 @@ struct Counter {
     /// download's first and following requests) are answered with this status: `(file, status,
     /// offset)`.
     failing_ranges: Arc<std::sync::Mutex<Vec<(String, u16, u64)>>>,
+    /// Files whose responses of more than this many bytes stop after them, the connection closed
+    /// short of the length they announce.
+    cut: Arc<std::sync::Mutex<Vec<(String, usize)>>>,
 }
 
 impl Counter {
@@ -102,12 +105,15 @@ fn serve(root: PathBuf) -> (String, Counter) {
                     Some((Some(a), b)) if a < len => ("206 Partial Content", a, b.unwrap_or(len - 1).min(len - 1)),
                     _ => ("200 OK", 0, len.saturating_sub(1)),
                 };
-                let body = if len == 0 { Vec::new() } else { data[a as usize..=b as usize].to_vec() };
-                seen.bytes.fetch_add(body.len() as u64, Ordering::SeqCst);
+                let mut body = if len == 0 { Vec::new() } else { data[a as usize..=b as usize].to_vec() };
                 let head = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{len}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
+                if let Some(&(_, keep)) = seen.cut.lock().unwrap().iter().find(|(p, _)| *p == path) {
+                    body.truncate(keep);
+                }
+                seen.bytes.fetch_add(body.len() as u64, Ordering::SeqCst);
                 let _ = stream.write_all(&[head.into_bytes(), body].concat());
             });
         }
@@ -229,16 +235,16 @@ fn a_remote_bbox_read_fetches_the_records_it_finds_and_not_the_files() {
     assert!(bytes * 10 < shp + dbf, "{bytes} bytes for a read of 101 of {POINTS} points ({} in the files)", shp + dbf);
     assert!(requests < 40, "{requests} requests: {paths:?}");
 
-    // A box that holds every point costs more in requests than the files do: they are downloaded,
-    // on top of the `.qix` that was read to find that out, and not the `.shx` entries too: a cold
-    // read (a server of its own) sends the download's requests and its bytes, the first bytes of
-    // each file and the `.qix` once more.
+    // A box that holds every point costs more in requests than the files do: the `.shp` and `.dbf`
+    // are streamed whole, on top of the `.qix` that was read to find that out, and not the `.shx`
+    // entries too: a cold read (a server of its own) sends the stream's requests and its bytes,
+    // the first bytes of each file and the `.qix` once more.
     let (base, counter) = serve(directory.path().to_path_buf());
     let everything = VectorOpenOptions { spatial_filter: Some(BOXES[2]), ..Default::default() };
     let layer = terrio::open_vector(&format!("{base}/points.shp"), &everything).unwrap().layers.remove(0);
     assert_eq!(layer.features.len(), POINTS - 1);
     let (requests, bytes, _) = counter.take();
-    let files = shp + dbf + size(directory.path(), "shx");
+    let files = shp + dbf;
     assert!(bytes >= files, "{bytes} bytes");
     assert!(bytes < files + size(directory.path(), "qix") + 64 * 1024, "{bytes} bytes for files of {files}");
     assert!(requests < 25, "{requests} requests");
@@ -668,4 +674,337 @@ fn a_remote_bbox_read_of_a_multipatch_shapefile_reads_by_range() {
     assert!(bytes < shp_len / 2, "remote MultiPatch bbox read transferred {bytes} bytes of {shp_len}");
     assert_eq!(keys(&remote), keys(&local));
     assert_eq!(terrio::vector::geometry_type_name(&remote), "MultiPolygon Z");
+}
+
+fn vector_info(path: &str) -> terrio::info::VectorInfo {
+    match terrio::info::info_path(path, &Default::default()).unwrap() {
+        terrio::info::Info::Vector(v) => v,
+        _ => panic!("{path} is not summarized as a vector"),
+    }
+}
+
+#[test]
+fn info_of_a_shapefile_reads_the_headers_of_its_files_as_ogrinfo_so_does() {
+    let directory = fixture(false);
+    let local = directory.path().join("points.shp");
+    let read = terrio::info::vector_info(&terrio::open_vector(local.to_str().unwrap(), &Default::default()).unwrap());
+    let summarized = vector_info(local.to_str().unwrap());
+    let (base, counter) = serve(directory.path().to_path_buf());
+    let remote = vector_info(&format!("{base}/points.shp"));
+    let (requests, bytes, paths) = counter.take();
+    // The headers, the `.prj` and the `.cpg` that is not there: no file downloaded.
+    assert!(bytes < 64 << 10, "{bytes} bytes: {paths:?}");
+    assert!(requests <= 6, "{requests} requests: {paths:?}");
+    assert!(!paths.contains(&"points.qix".to_string()), "{paths:?}");
+    let (a, b, c) = (&read.layers[0], &summarized.layers[0], &remote.layers[0]);
+    for l in [b, c] {
+        assert_eq!((&l.name, &l.geometry_type, l.crs.epsg, l.extent), (&a.name, &a.geometry_type, a.crs.epsg, a.extent));
+        assert_eq!(
+            l.fields.iter().map(|f| (&f.name, &f.field_type)).collect::<Vec<_>>(),
+            a.fields.iter().map(|f| (&f.name, &f.field_type)).collect::<Vec<_>>()
+        );
+        // The `.shx`'s records, slot 5050 deleted in the `.dbf` counted, as GDAL counts it; the
+        // features read leave it out.
+        assert_eq!(l.feature_count, POINTS);
+    }
+    assert_eq!(a.feature_count, POINTS - 1);
+    // A URL with a query, as a signed one has, is summarized too.
+    assert_eq!(vector_info(&format!("{base}/points.shp?token=a.b")).layers[0].feature_count, POINTS);
+    assert_eq!(summarized.driver, read.driver);
+    assert_eq!(remote.driver, read.driver);
+
+    // An `.shx` without its file code is not taken for one: the features are read.
+    let shx = directory.path().join("points.shx");
+    let good = std::fs::read(&shx).unwrap();
+    std::fs::write(&shx, [&[0u8; 4][..], &good[4..]].concat()).unwrap();
+    assert_eq!(vector_info(local.to_str().unwrap()).layers[0].feature_count, POINTS - 1);
+    std::fs::write(&shx, good).unwrap();
+
+    // Without an `.shx`, the features are read, here and at a URL: the deleted record left out.
+    std::fs::remove_file(directory.path().join("points.shx")).unwrap();
+    assert_eq!(vector_info(local.to_str().unwrap()).layers[0].feature_count, POINTS - 1);
+    // A new server, so a new URL: the process's HTTP cache still holds the `.shx` fetched above
+    // from the first server's URL, which would hide that the file is gone.
+    let (base, _) = serve(directory.path().to_path_buf());
+    assert_eq!(vector_info(&format!("{base}/points.shp")).layers[0].feature_count, POINTS - 1);
+}
+
+#[test]
+fn info_of_a_shapefile_with_z_values_names_the_type_as_a_read_does() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("points.shp");
+    let mut layer = Layer::new("points");
+    layer.add_field(FieldDef::new("id", FieldType::Integer));
+    for i in 0..300 {
+        // Null geometries first, so that the first 100 geometries come from further records.
+        let geometry = (i >= 150).then(|| Geometry::point_z(i as f64, 1.0, 2.0));
+        layer.push(Feature { fid: i as u64, geometry, attributes: vec![FieldValue::Integer(i as i64)] });
+    }
+    terrio::write_vector(&[layer], path.to_str().unwrap(), &Default::default()).unwrap();
+    // A deleted slot among the first geometries: left out of them, counted as a record.
+    let dbf = directory.path().join("points.dbf");
+    let mut bytes = std::fs::read(&dbf).unwrap();
+    let (header, record) = (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, u16::from_le_bytes([bytes[10], bytes[11]]) as usize);
+    bytes[header + 200 * record] = b'*';
+    std::fs::write(dbf, bytes).unwrap();
+    let path = path.to_str().unwrap();
+    let read = terrio::info::vector_info(&terrio::open_vector(path, &Default::default()).unwrap());
+    let (base, counter) = serve(directory.path().to_path_buf());
+    let remote = vector_info(&format!("{base}/points.shp"));
+    // The headers, then the first `.shx` entries and `.shp` records: a few blocks.
+    let (requests, _, paths) = counter.take();
+    assert!(requests <= 8, "{requests} requests: {paths:?}");
+    for summarized in [vector_info(path), remote] {
+        let (a, b) = (&read.layers[0], &summarized.layers[0]);
+        assert!(a.geometry_type.ends_with(" Z") || a.geometry_type.ends_with(" ZM"), "{}", a.geometry_type);
+        assert_eq!((&b.geometry_type, b.extent), (&a.geometry_type, a.extent));
+        assert_eq!((b.feature_count, a.feature_count), (300, 299));
+    }
+}
+
+#[test]
+fn info_of_a_shapefile_with_large_z_records_samples_a_bounded_number_of_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("lines.shp");
+    let mut layer = Layer::new("lines");
+    layer.add_field(FieldDef::new("id", FieldType::Integer));
+    for i in 0..200 {
+        let line = (0..4000).map(|j| terrio::vector::Coord::xyz(j as f64, i as f64, 1.0)).collect();
+        layer.push(Feature { fid: i as u64, geometry: Some(Geometry::LineString(line)), attributes: vec![FieldValue::Integer(i as i64)] });
+    }
+    terrio::write_vector(&[layer], path.to_str().unwrap(), &Default::default()).unwrap();
+    let (base, counter) = serve(directory.path().to_path_buf());
+    let remote = vector_info(&format!("{base}/lines.shp"));
+    let (requests, bytes, _) = counter.take();
+    // Records of 96 KB: the files are downloaded, with no record fetched before.
+    let files: u64 = ["shp", "shx", "dbf"].iter().map(|e| std::fs::metadata(path.with_extension(e)).unwrap().len()).sum();
+    assert!(requests <= 16 && bytes <= files + 64 * 1024, "{requests} requests, {bytes} bytes for {files}");
+    let read = terrio::info::vector_info(&terrio::open_vector(path.to_str().unwrap(), &Default::default()).unwrap());
+    assert_eq!(remote.layers[0].geometry_type, read.layers[0].geometry_type);
+    assert_eq!(remote.layers[0].geometry_type, "LineString Z");
+}
+
+#[test]
+fn info_of_a_shapefile_whose_shp_record_is_larger_than_its_shx_says_is_read_whole() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("points.shp");
+    let mut layer = Layer::new("points");
+    layer.add_field(FieldDef::new("id", FieldType::Integer));
+    for i in 0..100_000 {
+        layer.push(Feature {
+            fid: i as u64,
+            geometry: Some(Geometry::point_z(i as f64, 1.0, 2.0)),
+            attributes: vec![FieldValue::Integer(i)],
+        });
+    }
+    terrio::write_vector(&[layer], path.to_str().unwrap(), &Default::default()).unwrap();
+    // The first record's own header claims 2 MiB where the `.shx` says 36 bytes: past the sample's
+    // budget, so the summary gives way to the read of the features (which leaves out the deleted
+    // row) rather than fetch it.
+    let mut shp = std::fs::read(&path).unwrap();
+    shp[104..108].copy_from_slice(&(1u32 << 20).to_be_bytes());
+    std::fs::write(&path, shp).unwrap();
+    let dbf = directory.path().join("points.dbf");
+    let mut bytes = std::fs::read(&dbf).unwrap();
+    let (header, record) = (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, u16::from_le_bytes([bytes[10], bytes[11]]) as usize);
+    bytes[header + 5 * record] = b'*';
+    std::fs::write(dbf, bytes).unwrap();
+    let local = vector_info(path.to_str().unwrap());
+    let (base, _) = serve(directory.path().to_path_buf());
+    let remote = vector_info(&format!("{base}/points.shp"));
+    assert_ne!(local.layers[0].feature_count, 100_000);
+    assert_ne!(remote.layers[0].feature_count, 100_000);
+}
+
+/// The layer of the fixture's files read whole, eagerly and as a stream.
+fn whole_reads(url: &str, options: &VectorOpenOptions) -> terrio::Result<(Layer, Layer)> {
+    let eager = terrio::open_vector(url, options)?.layers.remove(0);
+    let streamed = terrio::stream::open_layers(url, options, 64)?.remove(0).read_all()?;
+    Ok((eager, streamed))
+}
+
+#[test]
+fn a_remote_read_without_a_box_streams_the_shp_and_dbf_and_not_the_shx() {
+    let directory = fixture(false);
+    let local = directory.path().join("points.shp");
+    let options = VectorOpenOptions::default();
+    let expected = terrio::open_vector(local.to_str().unwrap(), &options).unwrap().layers.remove(0);
+    let (shp, dbf, shx) = (size(directory.path(), "shp"), size(directory.path(), "dbf"), size(directory.path(), "shx"));
+    for stream in [false, true] {
+        // A server of its own: the files are cached by URL.
+        let (base, counter) = serve(directory.path().to_path_buf());
+        let url = format!("{base}/points.shp");
+        let layer = if stream {
+            terrio::stream::open_layers(&url, &options, 64).unwrap().remove(0).read_all().unwrap()
+        } else {
+            terrio::open_vector(&url, &options).unwrap().layers.remove(0)
+        };
+        assert_eq!(keys(&layer), keys(&expected), "stream {stream}");
+        assert_eq!((layer.name.as_str(), layer.crs_epsg()), (expected.name.as_str(), expected.crs_epsg()), "stream {stream}");
+        assert_eq!(format!("{:?}", layer.schema.fields()), format!("{:?}", expected.schema.fields()), "stream {stream}");
+        let (_, bytes, paths) = counter.take();
+        // The first bytes of each file, then the rest of the `.shp` and `.dbf` in one request each.
+        let count = |name: &str| paths.iter().filter(|p| *p == name).count();
+        assert_eq!((count("points.shp"), count("points.dbf"), count("points.shx")), (2, 2, 1), "stream {stream}: {paths:?}");
+        assert!(bytes < shp + dbf + 64 * 1024 && shx > 64 * 1024, "stream {stream}: {bytes} bytes for {shp} + {dbf}");
+    }
+}
+
+#[test]
+fn a_remote_read_types_its_fields_as_the_read_of_its_local_files_does() {
+    let directory = fixture(false);
+    let (base, _) = serve(directory.path().to_path_buf());
+    let local = terrio::stream::open_layers(directory.path().join("points.shp").to_str().unwrap(), &VectorOpenOptions::default(), 64)
+        .unwrap()
+        .remove(0);
+    let remote = terrio::stream::open_layers(&format!("{base}/points.shp"), &VectorOpenOptions::default(), 64).unwrap().remove(0);
+    for i in 0..local.layer().schema.len() {
+        assert_eq!(remote.ogr_type(i), local.ogr_type(i), "field {i}");
+    }
+}
+
+#[test]
+fn a_remote_read_without_a_box_reads_a_range_of_features_and_a_padded_dbf_header() {
+    let directory = fixture(false);
+    // 40 bytes more of header before the first row, as some writers leave.
+    let dbf = directory.path().join("points.dbf");
+    let bytes = std::fs::read(&dbf).unwrap();
+    let header = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let mut padded = bytes[..header].to_vec();
+    padded.extend_from_slice(&[0u8; 40]);
+    padded.extend_from_slice(&bytes[header..]);
+    padded[8..10].copy_from_slice(&((header + 40) as u16).to_le_bytes());
+    std::fs::write(&dbf, padded).unwrap();
+    let (base, _) = serve(directory.path().to_path_buf());
+    let url = format!("{base}/points.shp");
+    for (skip, max) in [(0, None), (3, Some(10)), (0, Some(0)), (29_990, Some(50))] {
+        let options = VectorOpenOptions { skip_features: skip, max_features: max, ..Default::default() };
+        let local = terrio::open_vector(directory.path().join("points.shp").to_str().unwrap(), &options).unwrap().layers.remove(0);
+        let (eager, streamed) = whole_reads(&url, &options).unwrap();
+        assert_eq!(keys(&eager), keys(&local), "{skip}/{max:?}");
+        assert_eq!(keys(&streamed), keys(&local), "{skip}/{max:?} streamed");
+    }
+}
+
+#[test]
+fn a_remote_read_whose_response_is_cut_short_fails_rather_than_ending_early() {
+    let directory = fixture(false);
+    for (ext, bbox) in [("shp", None), ("dbf", None), ("shp", Some(BOXES[2])), ("dbf", Some(BOXES[2]))] {
+        let (base, counter) = serve(directory.path().to_path_buf());
+        // Past the first request, which reads 16 KiB.
+        counter.cut.lock().unwrap().push((format!("points.{ext}"), 100_000));
+        let options = VectorOpenOptions { spatial_filter: bbox, ..Default::default() };
+        let read = whole_reads(&format!("{base}/points.shp"), &options);
+        assert!(read.is_err(), "{ext} {bbox:?}: {:?}", read.map(|(l, _)| l.features.len()));
+    }
+}
+
+/// The read of `url` without a box, and with one, is the read of `local`, eagerly and as a stream:
+/// features, type, extent, CRS and fields, or the same failure.
+fn assert_whole_read_is_local(local: &Path, url: &str, label: &str) {
+    assert_read_is_local(local, url, &VectorOpenOptions::default(), label);
+    let options = VectorOpenOptions { spatial_filter: Some((0.0, 0.0, 5_000.0, 2.0)), ..Default::default() };
+    assert_read_is_local(local, url, &options, &format!("{label} in a box"));
+}
+
+fn assert_read_is_local(local: &Path, url: &str, options: &VectorOpenOptions, label: &str) {
+    let expected = terrio::open_vector(local.to_str().unwrap(), options).map(|mut d| d.layers.remove(0));
+    let (eager, streamed) = match whole_reads(url, options) {
+        Ok(read) => read,
+        Err(error) => {
+            assert!(expected.is_err(), "{label}: {error}");
+            return;
+        }
+    };
+    let expected = expected.unwrap_or_else(|e| panic!("{label}: the remote read succeeds, the local one fails: {e}"));
+    for (layer, how) in [(&eager, "eager"), (&streamed, "streamed")] {
+        assert_eq!(keys(layer), keys(&expected), "{label} {how}");
+        assert_eq!(layer.geom_type, expected.geom_type, "{label} {how}");
+        assert_eq!(layer.crs_wkt(), expected.crs_wkt(), "{label} {how}");
+        assert_eq!(format!("{:?}", layer.schema.fields()), format!("{:?}", expected.schema.fields()), "{label} {how}");
+    }
+    assert_eq!(format!("{:?}", eager.extent), format!("{:?}", expected.extent), "{label}");
+}
+
+#[test]
+fn a_remote_read_without_a_box_of_awkward_files_is_the_local_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let ring = |x: f64, z: f64| {
+        vec![
+            wbvector::Coord::xyz(x, 0.0, z),
+            wbvector::Coord::xyz(x + 4.0, 0.0, z),
+            wbvector::Coord::xyz(x + 4.0, 4.0, z),
+            wbvector::Coord::xyz(x, 0.0, z),
+        ]
+    };
+    let hole = |x: f64| {
+        vec![
+            wbvector::Coord::xyz(x + 1.0, 0.5, 1.0),
+            wbvector::Coord::xyz(x + 2.0, 0.5, 1.0),
+            wbvector::Coord::xyz(x + 2.0, 1.5, 1.0),
+            wbvector::Coord::xyz(x + 1.0, 0.5, 1.0),
+        ]
+    };
+    let mut layer = Layer::new("shapes");
+    layer.add_field(FieldDef::new("id", FieldType::Integer));
+    layer.add_field(FieldDef::new("v", FieldType::Float));
+    for i in 0..3000 {
+        let x = i as f64 * 5.0;
+        let geometry = match i % 3 {
+            0 => None,
+            1 => Some(Geometry::multi_polygon(vec![(ring(x, i as f64), vec![hole(x)]), (ring(x + 100_000.0, 2.0), vec![])])),
+            _ => Some(Geometry::multi_polygon(vec![(ring(x, 3.0), vec![])])),
+        };
+        layer.push(Feature { fid: i, geometry, attributes: vec![FieldValue::Integer(i as i64), FieldValue::Float(i as f64 / 7.0)] });
+    }
+    let shp = directory.path().join("shapes.shp");
+    terrio::write_vector(&[layer], shp.to_str().unwrap(), &Default::default()).unwrap();
+    let (base, _) = serve(directory.path().to_path_buf());
+    let url = format!("{base}/shapes.shp");
+    assert_whole_read_is_local(&shp, &url, "z polygons and null shapes");
+
+    // A `.dbf` with fewer rows than the `.shp` has shapes, then one too short for its header.
+    let dbf = directory.path().join("shapes.dbf");
+    let bytes = std::fs::read(&dbf).unwrap();
+    let (header, record) = (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, u16::from_le_bytes([bytes[10], bytes[11]]) as usize);
+    let mut fewer = bytes[..header + 1000 * record].to_vec();
+    fewer[4..8].copy_from_slice(&1000u32.to_le_bytes());
+    std::fs::write(&dbf, &fewer).unwrap();
+    let (base, _) = serve(directory.path().to_path_buf());
+    assert_whole_read_is_local(&shp, &format!("{base}/shapes.shp"), "fewer rows");
+    std::fs::write(&dbf, &bytes[..header + 1000 * record]).unwrap();
+    let (base, _) = serve(directory.path().to_path_buf());
+    assert_whole_read_is_local(&shp, &format!("{base}/shapes.shp"), "rows cut short");
+    std::fs::write(&dbf, vec![0u8; 10]).unwrap();
+    let (base, _) = serve(directory.path().to_path_buf());
+    assert_whole_read_is_local(&shp, &format!("{base}/shapes.shp"), "short dbf");
+}
+
+#[test]
+fn a_shapefile_encoding_option_does_not_fail_the_open_of_another_format() {
+    let directory = fixture(false);
+    let geojson = directory.path().join("points.geojson");
+    std::fs::write(&geojson, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+    let mut options = VectorOpenOptions::default();
+    options.shapefile.encoding = Some("no-such-encoding".into());
+    assert!(terrio::open_vector(geojson.to_str().unwrap(), &options).is_ok());
+}
+
+#[test]
+fn a_remote_read_that_fails_part_way_does_not_show_the_query_of_any_file() {
+    let directory = fixture(false);
+    for ext in ["shp", "dbf"] {
+        let (base, counter) = serve(directory.path().to_path_buf());
+        // Past the first bytes of each file: the transfer of the rest fails.
+        counter.failing_ranges.lock().unwrap().push((format!("points.{ext}"), 403, 1));
+        let url = format!("{base}/points.shp?sig=SECRET");
+        for options in [VectorOpenOptions::default(), VectorOpenOptions { spatial_filter: Some(BOXES[2]), ..Default::default() }] {
+            let error = whole_reads(&url, &options).map(|_| ()).unwrap_err();
+            // An HTTP error, as the download gave: not one a GDAL fallback reads again.
+            assert!(matches!(error, terrio::Error::Http(_)), "{ext}: {error:?}");
+            let error = error.to_string();
+            assert!(!error.contains("SECRET"), "{ext}: {error}");
+            assert!(error.contains("points."), "{ext}: {error}");
+        }
+    }
 }

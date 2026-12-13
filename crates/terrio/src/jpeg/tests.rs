@@ -235,11 +235,22 @@ fn ycc_converts_as_libjpeg() {
     // Grey stays grey; saturated chroma, worked out with libjpeg's tables.
     assert_eq!([ycc(128, 128, 128), ycc(0, 0, 255), ycc(255, 255, 0)], [[128, 128, 128], [178, 0, 0], [76, 255, 255]]);
     // Every sample, as the arithmetic gives it.
+    let (cb, cr): (Vec<u8>, Vec<u8>) = (0..1u32 << 16).map(|i| ((i >> 8) as u8, i as u8)).unzip();
+    let mut row = vec![0; 3 << 16];
     for y in 0..=255u8 {
         let mut theirs: Vec<u8> = (0..1 << 16).flat_map(|i: u32| [y, (i >> 8) as u8, i as u8]).collect();
         let ours: Vec<u8> = theirs.as_chunks::<3>().0.iter().flat_map(|p| ycc(p[0], p[1], p[2])).collect();
         reference::ycc_to_rgb(&mut theirs);
         assert_eq!(ours, theirs, "Y {y}");
+        // A row at a time, as the SIMD kernel converts it where the CPU has one.
+        let ys = vec![y; 1 << 16];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            assert_eq!(super::decode_simd::ycc_rgb_prefix(&ys, &cb, &cr, &mut row), 1 << 16);
+            assert_eq!(row, theirs, "Y {y}, AVX2");
+        }
+        ycc_row(&ys, &cb, &cr, &mut row);
+        assert_eq!(row, theirs, "Y {y}, by row");
     }
 }
 
@@ -282,14 +293,123 @@ fn decodes_subsampled_and_restarted_streams() {
     assert_eq!((ours.width, ours.height, ours.components), (w, h, 1));
 }
 
+/// The wide refill reads the same bits as a byte-by-byte reader whatever its alignment: stuffed
+/// `0xFF 0x00` pairs at every offset of an eight-byte window, then the marker that ends the
+/// segment and the zero bits after it.
+#[test]
+fn wide_refill_reads_stuffed_streams_bit_for_bit() {
+    for seed in 0..96u64 {
+        let spacing = 1 + seed as usize % 11;
+        let raw: Vec<u8> =
+            noise(150 + seed as usize, seed).into_iter().enumerate().map(|(i, b)| if i % spacing == 0 { 0xff } else { b }).collect();
+        let mut data: Vec<u8> = raw.iter().flat_map(|&b| if b == 0xff { vec![0xff, 0x00] } else { vec![b] }).collect();
+        data.extend_from_slice(&[0xff, 0xd9]);
+        let expected_bits: Vec<u8> =
+            raw.iter().flat_map(|b| (0..8).rev().map(move |i| b >> i & 1)).chain(std::iter::repeat_n(0, 128)).collect();
+        let widths = [1u32, 7, 3, 16, 5, 13, 8, 2, 11, 9, 24, 4];
+        let mut bits = Bits::new(&data, 0);
+        let mut at = 0usize;
+        for n in widths.iter().cycle() {
+            if at > raw.len() * 8 + 64 {
+                break;
+            }
+            let want = expected_bits[at..at + *n as usize].iter().fold(0u32, |v, &b| v << 1 | b as u32);
+            assert_eq!(bits.bits(*n), want, "seed {seed}, bit {at}");
+            at += *n as usize;
+        }
+        assert!(bits.marker, "seed {seed}");
+    }
+}
+
+/// Streams full of stuffed bytes (noise at quality 100) decode alike with the combined-lookup
+/// block decoder of the whole-image reader and the streaming reader's per-symbol one, with and
+/// without restart intervals, optimized Huffman tables (codes past the lookup) and subsampling.
+#[test]
+fn combined_lookup_decoder_matches_the_streaming_reader_on_noisy_streams() {
+    use jpeg_encoder::SamplingFactor as F;
+    let (w, h) = (61usize, 45usize);
+    let rgb = noise(w * h * 3, 7);
+    let (mut checked, mut stuffed) = (0, 0);
+    for (sampling, restart, optimized, quality) in
+        [(F::F_1_1, 0, false, 100), (F::F_1_1, 0, true, 100), (F::F_2_2, 5, false, 95), (F::F_2_1, 3, false, 60), (F::F_1_2, 0, false, 100)]
+    {
+        let mut bytes = Vec::new();
+        let mut enc = jpeg_encoder::Encoder::new(&mut bytes, quality);
+        enc.set_sampling_factor(sampling);
+        enc.set_optimized_huffman_tables(optimized);
+        if restart > 0 {
+            enc.set_restart_interval(restart);
+        }
+        enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).unwrap();
+        stuffed += bytes.windows(2).filter(|p| *p == [0xff, 0x00]).count();
+        for color in [Color::Raw, Color::Rgb] {
+            let eager = decode(&bytes, color).unwrap();
+            let streaming = decode_streaming_bytes(&bytes, color).unwrap();
+            assert!(eager.data == streaming.data, "{sampling:?}, restart {restart}, optimized {optimized}");
+            checked += 1;
+        }
+        // Cut anywhere in the entropy-coded data, as libjpeg continues with zero bits: the two
+        // readers still agree, errors included.
+        for cut in (bytes.len() - 12..bytes.len()).chain((600..bytes.len()).step_by(37)) {
+            let (eager, streaming) = (decode(&bytes[..cut], Color::Raw), decode_streaming_bytes(&bytes[..cut], Color::Raw));
+            let what = format!("{sampling:?}, restart {restart}, cut {cut}");
+            assert_eq!(eager.is_err(), streaming.is_err(), "{what}");
+            if let (Ok(eager), Ok(streaming)) = (eager, streaming) {
+                assert!(eager.data == streaming.data, "{what}");
+            }
+        }
+    }
+    assert_eq!(checked, 10);
+    assert!(stuffed > 20, "{stuffed} stuffed bytes");
+}
+
+/// The block decoder's table entries and its fallbacks, on hand-built bits: a ZRL symbol (three
+/// of them skip 48 coefficients), a code longer than the lookup (11 ones then a zero is 12 bits),
+/// and a DC symbol above 11 (an error as before).
+#[test]
+fn combined_lookup_handles_zrl_long_codes_and_invalid_dc_sizes() {
+    // DC: one 1-bit code for size 0. AC: three 2-bit codes, 00 = EOB, 01 = ZRL, 10 = run 0 size 1.
+    let dc = Huffman::new(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], vec![0], false).unwrap();
+    let ac = Huffman::new(&[0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], vec![0x00, 0xf0, 0x01], true).unwrap();
+    // 0 (DC) 01 01 01 (ZRL x3) 10 1 (coefficient 1 at zigzag 49) 00 (EOB).
+    let data = [0b0010_1011, 0b0100_0000, 0xff, 0xd9];
+    let mut block = [0i32; 64];
+    let mut pred = 5;
+    Bits::new(&data, 0).decode_block(&dc, &ac, &mut pred, &mut block).unwrap();
+    let mut expected = [0i32; 64];
+    expected[0] = 5;
+    expected[ZIGZAG[49]] = 1;
+    assert_eq!(block, expected);
+
+    // AC codes of 1 to 12 bits, one each: 0, 10, 110, ... The 12-bit code 111111111110 is symbol
+    // 0x03 (size 3) and is not in the lookup; it reads the extra bits 101 = 5.
+    let mut counts = [1u8; 16];
+    counts[12..].fill(0);
+    let values = vec![0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x03];
+    let ac = Huffman::new(&counts, values, true).unwrap();
+    assert!(ac.combined.contains(&0), "a code past the lookup has no entry");
+    // 0 (DC) 111111111110 101 0 (EOB).
+    let data = [0b0111_1111, 0b1111_0101, 0b0100_0000, 0xff, 0xd9];
+    let mut block = [0i32; 64];
+    Bits::new(&data, 0).decode_block(&dc, &ac, &mut 0, &mut block).unwrap();
+    let mut expected = [0i32; 64];
+    expected[ZIGZAG[1]] = 5;
+    assert_eq!(block, expected);
+
+    // A DC symbol above 11 is an error.
+    let dc_bad = Huffman::new(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], vec![12], false).unwrap();
+    let data = [0u8; 8];
+    assert!(Bits::new(&data, 0).decode_block(&dc_bad, &ac, &mut 0, &mut [0i32; 64]).is_err());
+}
+
 /// A table with more codes of one length than fit in that many bits is an error, not a panic.
 #[test]
 fn overfull_huffman_table_is_an_error() {
     let mut counts = [0u8; 16];
     counts[0] = 2;
-    assert!(Huffman::new(&counts, vec![0, 1]).is_ok());
+    assert!(Huffman::new(&counts, vec![0, 1], true).is_ok());
     counts[0] = 3;
-    assert!(Huffman::new(&counts, vec![0, 1, 2]).is_err());
+    assert!(Huffman::new(&counts, vec![0, 1, 2], true).is_err());
 }
 
 /// A scan naming a Huffman table beyond JPEG's four is an error, not a panic.
@@ -359,12 +479,95 @@ fn idct_shortcuts_give_the_full_transform() {
     }
 }
 
+/// The SIMD kernels, where the CPU has them, give the scalar code's samples: the IDCT of blocks of
+/// every sparsity with dequantized coefficients up to `LANES_MAX` in magnitude (all of them at
+/// that bound on a quarter of the blocks), refused beyond it without a sample written; the
+/// upsampled pairs of rows of every width up to several vectors, extremes included. Without AVX2
+/// it checks only that the kernels decline; the x86-64 runners of the `ubuntu-latest` CI jobs have
+/// it (AMD EPYC 7763, 9V45 and 9V74, Intel Xeon 6973P and 6975P, as the bench workflow records).
+#[test]
+fn simd_kernels_give_the_scalar_samples() {
+    use super::decode_simd::{self, LANES_MAX};
+    #[cfg(target_arch = "x86_64")]
+    let simd = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let simd = false;
+    for seed in 0..20_000u64 {
+        let bytes = noise(64 * 4, seed);
+        let (mut coef, mut q) = ([0i32; 64], [1u16; 64]);
+        for i in 0..64 {
+            if i > 0 && bytes[192 + i] as u64 % 8 >= seed % 9 {
+                continue;
+            }
+            let v = i16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]) as i32;
+            if seed % 4 == 0 {
+                coef[i] = if v < 0 { -LANES_MAX } else { LANES_MAX };
+            } else {
+                q[i] = 1 + bytes[128 + i] as u16 % 16;
+                coef[i] = v % (LANES_MAX + 1) / q[i] as i32;
+            }
+        }
+        let (mut ours, mut theirs) = ([0u8; 64], [0u8; 64]);
+        assert_eq!(decode_simd::try_idct_islow(&coef, &q, &mut ours, 8), simd, "seed {seed}");
+        idct_islow_scalar(&coef, &q, &mut theirs, 8);
+        if simd {
+            assert_eq!(ours, theirs, "seed {seed}: {coef:?} {q:?}");
+        }
+    }
+    // At the bound with each output sample's signs (those of its basis function, so that every
+    // term adds to it), or their opposite: the largest values either pass reaches.
+    let sign = |k: usize, at: usize| if (std::f64::consts::PI * ((2 * at + 1) * k) as f64 / 16.0).cos() < 0.0 { -1 } else { 1 };
+    for (r, c, s) in (0..64).flat_map(|i| [(i / 8, i % 8, 1), (i / 8, i % 8, -1)]) {
+        let coef: [i32; 64] = std::array::from_fn(|k| s * LANES_MAX * sign(k / 8, r) * sign(k % 8, c));
+        let (mut ours, mut theirs) = ([0u8; 64], [0u8; 64]);
+        assert_eq!(decode_simd::try_idct_islow(&coef, &[1; 64], &mut ours, 8), simd);
+        idct_islow_scalar(&coef, &[1; 64], &mut theirs, 8);
+        if simd {
+            assert_eq!(ours, theirs, "sample ({r}, {c}), sign {s}");
+        }
+    }
+    // Beyond the bound, as a coefficient or dequantized, or with a 16-bit table's quantizer above
+    // 255 (even one it does not dequantize past): refused.
+    for (k, qk) in [(LANES_MAX + 1, 1), (-LANES_MAX - 1, 1), (i32::MIN, 1), (i32::MAX, 0), (LANES_MAX, 2), (600, 2), (1, 256), (0, 65535)] {
+        for at in [0, 9, 63] {
+            let (mut coef, mut q) = ([0i32; 64], [1u16; 64]);
+            (coef[at], q[at]) = (k, qk);
+            let mut out = [7u8; 64];
+            assert!(!decode_simd::try_idct_islow(&coef, &q, &mut out, 8), "{k} x {qk} at {at}");
+            assert_eq!(out, [7; 64]);
+        }
+    }
+    for w in (3..300).chain([1000, 1027]) {
+        for (i0, i1) in [(noise(w, w as u64), noise(w, w as u64 + 1)), (vec![255; w], vec![255; w]), (vec![255; w], vec![0; w])] {
+            let pairs = w - 2;
+            let expected = if simd { pairs / 16 * 16 } else { 0 };
+            let mut o = vec![0u8; 2 * pairs];
+            assert_eq!(decode_simd::h2v1_prefix(&i0, &mut o), expected, "width {w}");
+            for k in 0..expected {
+                let (a, b, c) = (i0[k] as u32, i0[k + 1] as u32, i0[k + 2] as u32);
+                assert_eq!(o[2 * k..2 * k + 2], [((3 * b + a + 1) >> 2) as u8, ((3 * b + c + 2) >> 2) as u8], "h2v1, width {w}, {k}");
+            }
+            assert_eq!(decode_simd::h2v2_prefix(&i0, &i1, &mut o), expected, "width {w}");
+            let sum = |x: usize| i0[x] as u32 * 3 + i1[x] as u32;
+            for k in 0..expected {
+                let (last, this, next) = (sum(k), sum(k + 1), sum(k + 2));
+                assert_eq!(
+                    o[2 * k..2 * k + 2],
+                    [((3 * this + last + 8) >> 4) as u8, ((3 * this + next + 7) >> 4) as u8],
+                    "h2v2, width {w}, {k}"
+                );
+            }
+        }
+    }
+}
+
 /// The row-by-row output stage gives the image the plane-by-plane one gives: every sampling
 /// factor of up to four components (those libjpeg upsamples, those it replicates, and ratios
 /// that do not divide), images narrower and shorter than an MCU, raw and YCbCr colour.
 #[test]
 fn output_rows_match_the_whole_planes() {
-    let sizes: [(usize, usize); 8] = [(1, 1), (2, 3), (3, 2), (5, 7), (16, 16), (17, 9), (37, 29), (64, 33)];
+    // Some wide enough for the SIMD kernels' vectors, with remainders.
+    let sizes: [(usize, usize); 10] = [(1, 1), (2, 3), (3, 2), (5, 7), (16, 16), (17, 9), (37, 29), (64, 33), (139, 5), (517, 3)];
     let factors = [1, 2, 3, 4];
     let mut seed = 0;
     for &(width, height) in &sizes {
