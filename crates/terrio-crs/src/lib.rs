@@ -76,6 +76,7 @@ mod catalog;
 mod datum;
 mod def;
 mod epsg;
+mod equality;
 mod fits;
 use fits::{Datums, declared_fits, esri_fits, esri_same_datum, same_content, same_ellipsoid};
 pub(crate) use fits::{declared_fits_but_meridian, identify_by_shared_name};
@@ -124,6 +125,13 @@ pub use wkt1_write::{Described, describe, epsg_ellipsoid, from_proj_on};
 #[doc(hidden)]
 pub fn prefetch() {
     epsg::prefetch();
+}
+
+/// Whether the EPSG table has been indexed whole: the lookup of a CRS by its code reads its lines
+/// only.
+#[doc(hidden)]
+pub fn table_loaded() -> bool {
+    epsg::table_loaded()
 }
 
 /// The EPSG geographic 2D CRS on an EPSG geodetic datum with an ellipsoid (PROJ parameters such
@@ -352,7 +360,8 @@ pub fn epsg_reference_code(s: &str) -> Option<u32> {
 /// Whether an upper-cased definition names WGS 84's longitude/latitude CRS (EPSG:4326) by an
 /// alias: `WGS84`, `OGC:CRS84`, `CRS84`, or their URN and URL forms.
 fn is_wgs84_alias(upper: &str) -> bool {
-    matches!(upper, "WGS84" | "WGS 84" | "OGC:CRS84" | "CRS84" | "URN:OGC:DEF:CRS:OGC:1.3:CRS84") || upper.ends_with("/OGC/1.3/CRS84")
+    matches!(upper, "WGS84" | "WGS 84" | "OGC:CRS84" | "CRS84" | "URN:OGC:DEF:CRS:OGC:1.3:CRS84" | "URN:OGC:DEF:CRS:OGC::CRS84")
+        || upper.ends_with("/OGC/1.3/CRS84")
 }
 
 /// Canonical authority forms are independent of the optional projection engine.
@@ -1269,7 +1278,7 @@ impl SpatialRef {
     }
 
     /// Whether `Def::new` reads the CRS from the EPSG or ESRI table.
-    fn registry_entry(&self) -> bool {
+    pub(crate) fn registry_entry(&self) -> bool {
         match self.epsg {
             Some(code) => epsg::get(code).is_some() || epsg::compound(code).is_some(),
             None => self.esri.is_some_and(|c| !ESRI_UNLIKE_PROJ.contains(&c) && epsg::esri(c).is_some()),
@@ -1346,6 +1355,25 @@ impl SpatialRef {
                 self.to_wkt().is_some() && self.to_wkt() == other.to_wkt()
             }
         }
+    }
+
+    /// Whether this CRS is semantically equivalent to `other`, matching GDAL 3.12.1
+    /// (`OSRIsSameEx` with `IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=NO` when `ignore_axis_order` is
+    /// `false`, or `=YES` when `true`).
+    ///
+    /// Compares ellipsoid, datum, prime meridian, units, conversion parameters (within PROJ's
+    /// `1e-10` relative tolerance), explicit datum shifts, and axis order.
+    pub fn is_same(&self, other: &SpatialRef, ignore_axis_order: bool) -> bool {
+        equality::is_same(None, self, None, other, ignore_axis_order)
+    }
+
+    /// Whether two literal CRS definition strings describe semantically equivalent CRSs, matching
+    /// GDAL 3.12.1 (`OSRIsSameEx`). Preserves axis-order distinctions of aliases such as
+    /// `OGC:CRS84` (east-north) versus `EPSG:4326` (north-east).
+    pub fn is_same_definitions(a: &str, b: &str, ignore_axis_order: bool) -> Result<bool> {
+        let sa = Self::parse_literal(a)?;
+        let sb = Self::parse_literal(b)?;
+        Ok(equality::is_same(Some(a), &sa, Some(b), &sb, ignore_axis_order))
     }
 
     /// Converts to the projection engine's CRS.
@@ -1976,7 +2004,7 @@ pub(crate) fn is_registry_extension(wkt: &str, code: u32) -> bool {
 
 /// The node of a WKT whose axes are its horizontal axes, as PROJ 9.9.0 reads them: a compound
 /// CRS's horizontal CRS, and a bound CRS's source CRS (#1012 item 60); else its root.
-fn horizontal_root(wkt: &str) -> Option<wkt1::Node> {
+pub(crate) fn horizontal_root(wkt: &str) -> Option<wkt1::Node> {
     let horizontal = def::split_compound(wkt).map(|(horizontal, _)| horizontal);
     let root = crate::parsed::tree(horizontal.as_deref().unwrap_or(wkt))?;
     let source = root.key.eq_ignore_ascii_case("BOUNDCRS").then(|| root.child("SOURCECRS")).flatten().and_then(|s| {
@@ -3391,7 +3419,7 @@ impl Transformer {
                 lacks(&all[i].0)
                     || all[i].1.as_ref().is_some_and(|r| r.grid_operations_at(&self.src_horizontal, x, y, p).into_iter().any(lacks))
             };
-            if let Some((i, _)) = self.vertical_pick(all, x, y, p, missing) {
+            if let Some((i, _)) = self.vertical_pick(all, x, y, p, missing, missing) {
                 names.extend(all[i].0.grids());
                 // The horizontal transformation to the CRS it interpolates in (NZGD49 to NZGD2000
                 // for the Auckland 1946 height grid), as PROJ chains it.
@@ -3475,7 +3503,7 @@ impl Transformer {
             return Ok((
                 tx,
                 ty,
-                match self.vertical_height(x, y, p) {
+                match self.vertical_height(x, y, p)? {
                     Some(h) => h / b.to_meter,
                     // None applies: heights are kept, as by PROJ's ballpark.
                     None => {
@@ -3581,27 +3609,44 @@ impl Transformer {
     /// between the vertical CRSs PROJ picks for it: the most accurate whose area holds the point,
     /// a transformation interpolating in another datum's geographic CRS counting the accuracy of
     /// the horizontal transformation to it both ways (as PROJ chains it); the next when it fails
-    /// (outside its grid), up to three. `None` when none applies.
-    fn vertical_height(&self, x: f64, y: f64, p: datum::Point) -> Option<f64> {
-        match self.vertical_pick(&self.vertical_ops, x, y, p, |_| false)? {
-            (i, Some(h)) => {
+    /// (outside its grid), up to three. Stops with an error when the selected operation fails due
+    /// to a failed grid download, matching PROJ 9.9.0's `proj_trans` network-error behavior.
+    /// Returns `Ok(None)` when no vertical operation applies.
+    fn vertical_height(&self, x: f64, y: f64, p: datum::Point) -> Result<Option<f64>> {
+        // Check `network_failed()` only after `run_op` returns `None`, matching `datum::transform_with`:
+        // an operation whose grid is already retained still succeeds for in-coverage points even if
+        // another call recorded a fetch failure, while a failed download or remote pixel-block I/O
+        // error stops instead of falling back. Note that `fetch_failed` is tracked per grid name
+        // (as in `datum::transform_with`), so a point outside a grid's extent after a recorded fetch
+        // failure on that grid also stops until the cache is reset or the grid is registered.
+        let failed = |i: usize| {
+            self.vertical_ops[i].0.network_failed()
+                || self.vertical_ops[i]
+                    .1
+                    .as_ref()
+                    .is_some_and(|r| r.grid_operations_at(&self.src_horizontal, x, y, p).into_iter().any(|op| op.network_failed()))
+        };
+        match self.vertical_pick(&self.vertical_ops, x, y, p, |_| false, failed) {
+            Some((i, Some(h))) => {
                 route::note(Some(&self.vertical_ops[i].0), false, route::OpKind::Vertical);
-                Some(h)
+                Ok(Some(h))
             }
-            (_, None) => None,
+            Some((_, None)) => Err(Error::Crs(format!("cannot transform ({x}, {y}, {})", p.h))),
+            None => Ok(None),
         }
     }
 
     /// The transformation between the vertical CRSs [`Transformer::vertical_height`] picks for a
-    /// point among `ops`, with the height it gives; or, the first `stop` holds for (by its index:
-    /// one whose grid is missing), with none.
+    /// point among `ops`, with the height it gives; or, the first `stop_before` (before running
+    /// the op) or `stop_after` (after `run_op` fails) holds for, with none.
     fn vertical_pick(
         &self,
         ops: &[(std::sync::Arc<datum::Op>, Option<route::Route>)],
         x: f64,
         y: f64,
         p: datum::Point,
-        stop: impl Fn(usize) -> bool,
+        stop_before: impl Fn(usize) -> bool,
+        stop_after: impl Fn(usize) -> bool,
     ) -> Option<(usize, Option<f64>)> {
         let horizontal = &self.src_horizontal;
         let (dlon, dlat) = (p.lon.to_degrees(), p.lat.to_degrees());
@@ -3642,7 +3687,7 @@ impl Transformer {
             }
             let (i, _) = best?;
             let (op, route) = &ops[i];
-            if stop(i) {
+            if stop_before(i) {
                 return Some((i, None));
             }
             // The point's position in the interpolation CRS; its height stays as it is.
@@ -3653,8 +3698,8 @@ impl Transformer {
             if let Some(h) = q.and_then(|q| datum::run_op(op, q, false, true)).map(|r| r.h) {
                 return Some((i, Some(h)));
             }
-            // A grid it failed for by this run (a failed download).
-            if stop(i) {
+            // A grid it failed for by this run (a failed download or range read).
+            if stop_after(i) {
                 return Some((i, None));
             }
             excluded.push(i);

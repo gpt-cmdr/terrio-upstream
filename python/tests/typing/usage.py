@@ -167,6 +167,20 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
     collection: dict[str, Any] = layer.to_geojson()
     geo: dict[str, Any] = layer.__geo_interface__
     wkb: list[bytes | None] = layer.to_wkb()
+    geom: terrio.Geometry = terrio.Geometry.from_gml(
+        "<gml:Point><gml:pos>1 2</gml:pos></gml:Point>"
+    )
+    geom_wkb: bytes = geom.to_wkb()
+    geom_wkt: str = terrio.Geometry.from_wkb(geom_wkb).to_wkt()
+    geom_gml: str = terrio.Geometry.from_wkt(geom_wkt).to_gml(
+        crs="EPSG:25832",
+        srs_name_format="ogc_urn",
+        gml_id="g1",
+        namespace_decl=True,
+        compound_curve="curve",
+    )
+    print(geom.geometry_type, geom.is_curved, geom.is_empty, geom.has_z, geom.bounds, len(geom_gml))
+    _ = geom.to_linear(4.0).to_curve()
     columns: dict[str, list[Any]] = layer.columns()
     print(fields, collection["type"], geo["type"], len(wkb), sorted(columns))
     reprojected = layer.to_crs("EPSG:4326")
@@ -381,10 +395,15 @@ def rio(tmp: Path) -> None:
         nodata=-1,
         tiled=True,
     ) as dst:
+        writer_base: rasterio.io.DatasetWriterBase = dst
+        assert isinstance(writer_base, rasterio.io.DatasetReaderBase)
+        assert not isinstance(writer_base, rasterio.io.BufferedDatasetWriterBase)
         dst.write(data)
         dst.update_tags(source="usage")
         dst.build_overviews([2], Resampling.nearest)
     with rasterio.open(path) as src:
+        reader_base: rasterio.io.DatasetReaderBase = src
+        assert isinstance(reader_base, rasterio.io.DatasetReaderBase)
         window = Window(5, 5, 20, 10)
         part = src.read(1, window=window, masked=True)
         small = src.read(out_shape=(1, 20, 25), resampling=Resampling.bilinear)
@@ -398,6 +417,9 @@ def rio(tmp: Path) -> None:
         reproject(rasterio.band(src, 1), out, dst_transform=dst_t, dst_crs="EPSG:4326")
         polys = list(shapes(src.read(1) // 500, transform=src.transform))
         print(values, out.shape, len(polys))
+    with rasterio.io.MemoryFile() as mem:
+        mem_base: rasterio.io.MemoryFileBase = mem
+        assert isinstance(mem_base, rasterio.io.MemoryFileBase)
     mask = rasterize(
         [({"type": "Point", "coordinates": (500100.0, 4099900.0)}, 1)],
         (40, 50),

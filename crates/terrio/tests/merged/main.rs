@@ -20,6 +20,8 @@ mod citygml;
 mod cityjson;
 #[path = "../cog_copy_overviews.rs"]
 mod cog_copy_overviews;
+#[path = "../cog_statistics.rs"]
+mod cog_statistics;
 #[path = "../color_table_categories_rat.rs"]
 mod color_table_categories_rat;
 #[path = "../crs_compat.rs"]
@@ -52,6 +54,8 @@ mod geolocation_warp;
 mod geopackage;
 #[path = "../geoparquet_arrow.rs"]
 mod geoparquet_arrow;
+#[path = "../geoparquet_bbox_geometry.rs"]
+mod geoparquet_bbox_geometry;
 #[path = "../georeferencing.rs"]
 mod georeferencing;
 #[path = "../geotiff_complex.rs"]

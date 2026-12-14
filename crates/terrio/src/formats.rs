@@ -187,8 +187,8 @@ pub struct DriverInfo {
 impl RasterDriver {
     /// Whether this driver supports reading rasters by window, in place, rather than whole:
     /// GeoTIFF, JPEG 2000, PNG, JPEG, ERDAS Imagine (for local files and in-memory buffers; remote
-    /// `.img` sources are not read in place), VRT and the raw layouts (SRTM HGT, EHdr, ENVI, SAGA,
-    /// ERS, Idrisi and Surfer 6 binary grids).
+    /// `.img` sources are not read in place), VRT, Zarr (by chunk) and the raw layouts (SRTM HGT,
+    /// EHdr, ENVI, SAGA, ERS, Idrisi and Surfer 6 binary grids).
     ///
     /// This reports a driver capability, not a guarantee for every file: some variants (such as
     /// interlaced Adam7 PNGs, or 4-component, fractional-sampling, 12-bit, lossless or
@@ -204,6 +204,7 @@ impl RasterDriver {
                 | Self::JPEG
                 | Self::HFA
                 | Self::VRT
+                | Self::Zarr
                 | Self::SRTMHGT
                 | Self::EHdr
                 | Self::ENVI
@@ -504,43 +505,6 @@ impl VectorDriver {
         }
         let ext = extension(path)?;
         Self::ALL.iter().copied().find(|d| d.info().extensions.contains(&ext.as_str()))
-    }
-
-    /// The format library's format, when terrio does not supply the driver itself.
-    pub(crate) fn to_wb(self) -> Option<wbvector::VectorFormat> {
-        use wbvector::VectorFormat as F;
-        Some(match self {
-            Self::GeoJSON => F::GeoJson,
-            Self::TopoJSON => F::TopoJson,
-            Self::GPKG => F::GeoPackage,
-            Self::FlatGeobuf => F::FlatGeobuf,
-            Self::Shapefile => F::Shapefile,
-            Self::KML => F::Kml,
-            Self::GML => F::Gml,
-            Self::GPX => F::Gpx,
-            Self::MapInfo => F::MapInfoMif,
-            // `wbvector` is built without its KMZ and OSM PBF readers: terrio reads both itself.
-            Self::KMZ
-            | Self::OSM
-            | Self::Parquet
-            | Self::CityJSON
-            | Self::CityGML
-            | Self::Interlis
-            | Self::ESRIJSON
-            | Self::ESRIPBF
-            | Self::WFS
-            | Self::OAPIF
-            | Self::DXF
-            | Self::DWG
-            | Self::GeoJSONSeq
-            | Self::CSV
-            | Self::XLSX
-            | Self::MBTiles
-            | Self::PMTiles
-            | Self::MVT
-            | Self::HECRAS
-            | Self::Gdal => return None,
-        })
     }
 }
 

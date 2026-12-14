@@ -52,6 +52,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`hsinfo`](hyperspectral.md#command-line) | Inspect a hyperspectral scene and its wavelengths |
 | [`identify`](#identify) | Identify many datasets from their headers |
 | [`info`](#info) | Summarize a raster, vector dataset or point cloud |
+| [`interlis-import`](#interlis-import) | Import an INTERLIS 2.3 file as a GeoPackage |
 | [`is-valid`](#vector-topology) | Report the validity of each feature's geometry |
 | [`layer-algebra`](#vector-topology) | Polygon, line and point layer algebra (seven operations) |
 | [`lineref`](#lineref) | Linear referencing (like ogrlineref) |
@@ -273,6 +274,13 @@ computes band minimum, maximum, mean and standard deviation over valid pixels. R
 summarized from their header alone, and their overviews are listed. The subdatasets of netCDF,
 HDF5 and GeoPackage files are listed as `gdalinfo` lists them (`SUBDATASET_N_NAME` and
 `SUBDATASET_N_DESC`).
+
+A shapefile, local or at a URL, is summarized from the headers of its files, as `ogrinfo -so`
+summarizes it: the feature count is the number of records in the `.shx`, records marked deleted
+in the `.dbf` included, and the extent the bounds in the `.shp` header; a type with Z or M values
+reads its first 100 geometries for them (or is read whole when they would take more than
+1 MiB). With `-l` or `--oo`, and for a shapefile without an
+`.shx` or `.dbf`, the features are read: deleted records are left out of the count and the extent.
 
 A rotated raster's extent is the box around its four corners, and its text summary prints the
 geotransform in place of a pixel size. The WGS 84 extent is the box of the
@@ -628,7 +636,7 @@ writes none, with a warning).
 | `--append`, `--overwrite` | vectors, rasters (`--append`) | Add to or replace layers of an existing GeoPackage or vector tile archive; add a raster to a PMTiles or MBTiles archive of image tiles |
 | `--preserve-fid` | GeoPackage vectors | Use parsed feature IDs, including reader-generated IDs, as primary keys |
 | `--oo KEY=VALUE` | vectors | Open options (`X_POSSIBLE_NAMES=...` for CSV/XLSX; `HEADERS`, `FIELD_TYPES`, `HEADER_ROWS`, `FIRST_ROW`, `RANGE` for XLSX; `ZOOM_LEVEL`, `CLIP` for tiles; `WFS_*`; `SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES`, `XSD` for GML; `DATETIME`, `CRS`, `PAGE_SIZE`, `IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF...) |
-| `--lco KEY=VALUE` | vectors | Layer creation options (`RFC7946=YES` for GeoJSON; `GEOMETRY=AS_WKT\|AS_XY\|AS_EWKT` for CSV, where `AS_EWKT` is terrio's `SRID=<EPSG>;WKT`; `GEOMETRY=AS_XY\|AS_WKT\|NONE`, `HEADER_STYLE=BOLD`, `FREEZE_HEADER=YES`, `AUTOFILTER=YES`, `COLUMN_WIDTH=AUTO\|<n>`, `DATE_FORMAT`, `DATETIME_FORMAT`, `CREATION_TIME` for XLSX; `FID=NAME`, the primary key column, for GeoPackage...) |
+| `--lco KEY=VALUE` | vectors | Layer creation options (`RFC7946=YES` for GeoJSON; `GEOMETRY=AS_WKT\|AS_XY\|AS_EWKT` for CSV, where `AS_EWKT` is terrio's `SRID=<EPSG>;WKT`; `GEOMETRY=AS_XY\|AS_WKT\|NONE`, `HEADER_STYLE=BOLD`, `FREEZE_HEADER=YES`, `AUTOFILTER=YES`, `COLUMN_WIDTH=AUTO\|<n>`, `DATE_FORMAT`, `DATETIME_FORMAT`, `CREATION_TIME` for XLSX; `FID=NAME`, the primary key column, for GeoPackage; `SRSNAME_FORMAT=SHORT\|OGC_URN\|OGC_URL` and `COMPOUND_CURVE=COMPOSITE_CURVE\|CURVE` for GML; `COMPRESSION=NONE\|SNAPPY\|GZIP\|BROTLI\|ZSTD\|LZ4_RAW\|LZ4_HADOOP` (`ZSTD` in builds with the `libzstd` feature), `COMPRESSION_LEVEL` and `ROW_GROUP_SIZE` for GeoParquet...) |
 | `--co KEY=VALUE` | rasters | Creation options (GeoTIFF and COG: `ZLEVEL`, `ZSTD_LEVEL`...; COG: `LEVEL`; PNG: `ZLEVEL`; Zarr; netCDF: `FORMAT=NC4`, `COMPRESS=DEFLATE`, `ZLEVEL`, `CHUNKING`; PMTiles and MBTiles: `TILE_FORMAT=WEBP`...) |
 | `--minzoom N`, `--maxzoom N` | both | Zoom levels of PMTiles, MBTiles and MVT outputs |
 | `--kmz-resource PATH[=FILE]` | vectors | Pack an icon or companion file into a KMZ archive |
@@ -2441,7 +2449,9 @@ terrio proximity INPUT OUTPUT [--values 1,2] [--distunits PIXEL|GEO] [--maxdist 
 
 `--srcband`, `--nodata` (the value of pixels beyond `--maxdist`, 65535 by default),
 `--use-input-nodata`, `--fixed-buf-val`, `--ot` (Float32 by default). Targets are the non-zero
-pixels unless `--values` lists them.
+pixels unless `--values` lists them. `--distunits GEO` computes georeferenced Euclidean distances
+across both axes (including non-square and rotated pixels), rather than scaling by pixel width
+alone as GDAL does.
 
 ## clean-collar and nearblack
 
@@ -3489,16 +3499,20 @@ and multipolygon layers keep their declared type and hulls are forced to it, whi
 several polygons into one invalid polygon in a layer declared POLYGON; other layers' type
 becomes unknown.
 
-`set-geom-type` ports OGR's `forceTo` for linear geometries: `--geometry-type TYPE` (POINT,
-LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING, MULTIPOLYGON, GEOMETRYCOLLECTION or GEOMETRY,
-with an optional Z, M, ZM or 25D suffix), or a combination of `--multi`/`--single`, `--linear`
-and `--dim XY|XYZ|XYM|XYZM` (added Z and M values are 0). Conversions that cannot be made leave
-the geometry type as it is (OGR may still apply the target's dimensions); `--skip` drops those
+`set-geom-type` ports OGR's `forceTo` for linear and circular-arc curve geometries:
+`--geometry-type TYPE` (`POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`,
+`MULTIPOLYGON`, `GEOMETRYCOLLECTION`, `CIRCULARSTRING`, `COMPOUNDCURVE`, `CURVEPOLYGON`,
+`MULTICURVE`, `MULTISURFACE`, `CURVE`, `SURFACE` or `GEOMETRY`, with an optional `Z`, `M`, `ZM`
+or `25D` suffix), or a combination of `--multi`/`--single`, `--linear`/`--curve` and
+`--dim XY|XYZ|XYM|XYZM` (added Z and M values are 0). Conversions that cannot be made leave the
+geometry type as it is (OGR may still apply the target's dimensions); `--skip` drops those
 features. `--layer-only` changes only the declared layer type, `--feature-only` only the
-geometries. terrio has no curve geometries: `--curve` and curve or surface types are refused,
-and `--linear` changes nothing. GeoPackage writers, WKB exports and GeoArrow exports store M
-values (writers for formats without measure support drop them, and Shapefile ZIP writing refuses
-M coordinates), and the declared Z/M of a layer follows its geometries.
+geometries. `--linear` approximates circular arcs at GDAL's default 4° step; `--curve` promotes
+linear lines and polygons to `COMPOUNDCURVE`, `CURVEPOLYGON`, `MULTICURVE` or `MULTISURFACE`.
+Polyhedral/TIN types (`TIN`, `TRIANGLE`, `POLYHEDRALSURFACE`) are refused. GeoPackage writers,
+WKB exports and GeoArrow exports store M values (writers for formats without measure support drop
+them, and Shapefile ZIP writing refuses M coordinates), and the declared Z/M of a layer follows
+its geometries.
 
 `combine` collects each group's geometries into one feature: without `--group-by` the whole
 layer (an empty layer produces no features, as in GDAL), otherwise one feature per combination of the fields' values (repeat or comma-separate).
@@ -3556,7 +3570,16 @@ lower-dimensional contacts, as GDAL does. Multi geometry layers retain their
 declared type; unspecified/collection layers retain boundary-only intersections.
 Attributes, schema, layer name and CRS are retained, with output IDs sequential
 from 1. Points retain Z/M; line cuts interpolate source Z/M, while constructed
-polygon topology is XY. Invalid geometries are refused; repair them first with
+polygon topology is XY.
+
+A line is also cut where it meets itself or another line of its multi-line, and
+where a vertex touches the region's edge, as GDAL's GEOS overlay cuts it. A line
+crossing itself comes out as one line per loop and tail, in the order along the
+source, and a piece that lines retrace is emitted once. A crossing takes the mean
+Z/M of its two segments; a vertex lying on another segment gives its own Z/M to
+the meeting.
+
+Invalid geometries are refused; repair them first with
 `make-valid`. Exact inclusion at a transformed boundary can differ from GDAL by
 a few floating-point units. Reprojection does not snap input points to the
 transformed boundary. If a polygon result cannot be
@@ -3967,6 +3990,37 @@ projection value. Use normally generated parts for meaningful reference position
 
 Grouped route failures are reported as per-route warnings; as with ogrlineref,
 creation can succeed with an empty output if every selected route fails.
+
+## INTERLIS import
+
+```sh
+terrio interlis-import transfer.xtf cadastre.gpkg --epsg 9377 --json
+```
+
+Writes an INTERLIS 2.3 transfer file (XTF) as a GeoPackage, read without the `.ili` model. The
+tables of the classes are those of `terrio convert` (see [INTERLIS](formats.md#interlis)); the
+references are also recorded as relations of the
+[Related Tables extension](https://docs.ogc.org/is/18-000/18-000.html), in
+`gpkgext_relations`, joining `fid`s:
+
+- A reference attribute or embedded role of a class gets the mapping table `Topic.Class__name`.
+- A class whose objects have no `TID` and two reference fields is an association, with the
+  mapping table `Topic.Association__link`.
+- A relation joins two tables, so references to several classes are split, one mapping table
+  each, named after the classes too.
+
+Not related, and counted in the report: references to objects the file does not hold (including
+a `BID` naming another basket than the object's), association objects lacking one or both of
+their references, references inside structures, and classes without `TID` with one or more than
+two reference fields in the file. Two objects with the same `TID` are an
+error. `--epsg` sets the CRS of the geometries, without reprojecting. The output is replaced only
+when the import succeeds, and a pending write-ahead log or hot journal beside it is refused;
+memory grows with the number of objects. As with `convert`, an attribute named `fid`, the key
+column, is an error.
+
+GDAL names a relationship after its two tables, so of several relations between the same two
+tables it lists one; all of them are in `gpkgext_relations`. The input is a local file: `/vsizip/`
+and other virtual paths, which `convert` reads, are not.
 
 ## GeoPackage repacking
 

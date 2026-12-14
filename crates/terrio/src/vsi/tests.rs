@@ -328,6 +328,18 @@ fn parses_locations() {
     assert!(matches!(Node::parse("/vsisubfile/0_4,a.bin").unwrap().join("x"), Err(Error::Unsupported(_))));
 }
 
+/// Catches an S3 object or directory whose key holds a `?` named, in an error or a copy report's
+/// entry, with what follows the `?`, which terrio's other messages leave out of its name, while
+/// operational dataset paths (`child`, `sibling`) still preserve the full S3 key for I/O.
+#[test]
+fn s3_nodes_are_named_without_what_follows_a_query_in_their_key() {
+    let node = |key: &str| Node::S3 { bucket: "bucket".into(), key: key.into() };
+    assert_eq!(display_node(&node("dir?X-Amz-Signature=FAKE/sub")), "s3://bucket/dir?<redacted>");
+    assert_eq!(display_node(&node("dir/a b.tif")), "s3://bucket/dir/a b.tif");
+    assert_eq!(dataset::child("s3://bucket/dir?v=1", "zarr.json").unwrap(), "s3://bucket/dir?v=1/zarr.json");
+    assert_eq!(dataset::sibling("s3://bucket/dir?v=1/a.tif", "a.tfw").unwrap(), "s3://bucket/dir?v=1/a.tfw");
+}
+
 #[cfg(unix)]
 #[test]
 fn portable_moves_refuse_links_and_non_utf8_without_deleting_source() {
@@ -1419,6 +1431,29 @@ pub(crate) fn set_limit(resource: libc::__rlimit_resource_t, bytes: u64) {
     limit.rlim_cur = bytes;
     // SAFETY: as above.
     assert_eq!(unsafe { libc::setrlimit(resource, &limit) }, 0, "a soft limit of {bytes} bytes under a hard limit of {}", limit.rlim_max);
+}
+
+/// The calling process's resident-set soft limit, set for as long as the guard lives and restored
+/// to what it was when it drops, a failed assertion included.
+#[cfg(target_os = "linux")]
+pub(crate) struct RssLimit(libc::rlim_t);
+
+#[cfg(target_os = "linux")]
+impl RssLimit {
+    pub(crate) fn set(bytes: u64) -> Self {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `limit` is a valid rlimit, written by the call.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_RSS, &mut limit) }, 0);
+        set_limit(libc::RLIMIT_RSS, bytes);
+        Self(limit.rlim_cur)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RssLimit {
+    fn drop(&mut self) {
+        set_limit(libc::RLIMIT_RSS, self.0);
+    }
 }
 
 /// The address space the calling process has mapped (`VmSize`).

@@ -267,6 +267,18 @@ test("whole-raster toBytes keeps source items before explicit overrides and doma
   assert.equal(cropItems.B, "2");
 });
 
+test("BIGTIFF creation options take GDAL's values: only YES makes a small raster a BigTIFF", () => {
+  const base = terrio.rasterFromArray(new Float32Array(70 * 50).map((_, i) => i), 70, 50, [0, 1, 0, 50, 0, -1], "EPSG:4326");
+  for (const format of ["GTiff", "COG"]) {
+    for (const [BIGTIFF, version] of [["YES", 43], ["NO", 42], ["IF_NEEDED", 42], ["if_safer", 42]]) {
+      const bytes = base.toBytes("b.tif", { format, compress: "DEFLATE", creationOptions: { BIGTIFF } });
+      assert.equal(bytes[2] | (bytes[3] << 8), version, `${format} BIGTIFF=${BIGTIFF}`);
+      assert.deepEqual(terrio.open(bytes, "b.tif").readBand(1), base.readBand(1));
+    }
+    assert.throws(() => base.toBytes("b.tif", { format, creationOptions: { BIGTIFF: "SOMETIMES" } }), /BIGTIFF/);
+  }
+});
+
 test("Zstandard GeoTIFFs with predictors, decoded without the C library", () => {
   // Tiled and in strips, interleaved bands, the horizontal and floating-point predictors.
   const ints = new Int16Array(3 * 70 * 50).map((_, i) => ((i * 37) % 2001) - 1000);
@@ -803,6 +815,11 @@ test("CRS transforms", () => {
   assert.match(terrio.crsToWkt1Strict("EPSG:32633"), /^PROJCS\["WGS 84 \/ UTM zone 33N",.*AUTHORITY\["EPSG","32633"\]\]$/);
   assert.equal(terrio.crsToWkt1Strict("+proj=longlat +ellps=clrk66 +nadgrids=conus +no_defs"), undefined);
   assert.equal(terrio.crsToWkt1Strict("EPSG:4979"), undefined);
+  const wgs84LonLat = 'GEOGCRS["WGS 84 (lon/lat)",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["longitude",east,ORDER[1],ANGLEUNIT["degree",0.0174532925199433]],AXIS["latitude",north,ORDER[2],ANGLEUNIT["degree",0.0174532925199433]]]';
+  assert.equal(terrio.crsEquals("EPSG:4326", terrio.crsToProjjson("EPSG:4326")), true);
+  assert.equal(terrio.crsEquals("EPSG:4326", "EPSG:3857"), false);
+  assert.equal(terrio.crsEquals("EPSG:4326", wgs84LonLat), false);
+  assert.equal(terrio.crsEquals("EPSG:4326", wgs84LonLat, true), true);
   assert.match(crs.name, /UTM zone 33N/);
   assert.equal(crs.geographic, false);
   // PROJ 9.9.0 resolves the authority version separately from the EPSG code.
@@ -3899,6 +3916,14 @@ test("vector geometry operations: simplify, segmentize, hulls, swap-xy, set-geom
   const multi = terrio.setGeomType(line, { multi: true }).toGeoJSON();
   assert.equal(multi.features[0].geometry.type, "MultiLineString");
   assert.equal(terrio.setGeomType(line, { geometryType: "POINT", skip: true }).toGeoJSON().features.length, 2);
+  const curved = terrio.setGeomType("CIRCULARSTRING (1 0, 0 1, 0 -1)", {});
+  assert.equal(curved.toGeoJSON().features[0].geometry.type, "LineString");
+  assert.ok(curved.toGeoJSON().features[0].geometry.coordinates.length > 40);
+  const promoted = terrio.setGeomType(line, { curve: true });
+  assert.equal(promoted.toGeoJSON().features[0].geometry.type, "LineString");
+  const linearized = terrio.setGeomType("CIRCULARSTRING (0 0, 1 1, 2 0)", { linear: true }).toGeoJSON();
+  assert.equal(linearized.features[0].geometry.type, "LineString");
+  assert.equal(linearized.features[0].geometry.coordinates.length, 46);
   const groups = terrio.combine(line, { groupBy: ["k"] }).toGeoJSON();
   assert.deepEqual(groups.features.map((f) => f.properties.k), ["a", "b"]);
   assert.equal(groups.features[0].geometry.type, "GeometryCollection");
@@ -6617,4 +6642,15 @@ test("3D rings with a vertical closing edge stay closed across GeoJSON, FlatGeob
   } finally {
     source.free();
   }
+});
+
+test("importInterlisGpkg keeps relations", { skip: needs("sqlite") }, () => {
+  const xtf = new TextEncoder().encode(
+    '<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T BID="b">' +
+      '<M.T.Person TID="p"/><M.T.Parcel TID="a"><Owner REF="p"/></M.T.Parcel>' +
+      "</M.T></DATASECTION></TRANSFER>",
+  );
+  const { data, report } = terrio.importInterlisGpkg(xtf);
+  assert.equal(report.relations, 1);
+  assert.ok(terrio.validateGpkg(data).valid);
 });

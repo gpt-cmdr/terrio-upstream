@@ -5,13 +5,17 @@
 //! coordinates and their structure are handed to JavaScript in one call.
 
 use serde_json::ser::{CompactFormatter, Formatter};
+use terrio::vector::{Coord, Feature, FieldValue, Geometry, Layer, Ring};
 use wasm_bindgen::prelude::*;
-use wbvector::{Coord, Feature, FieldValue, Geometry, Layer, Ring};
 
-/// The length of the text parsed at once, and the bytes of coordinates given to JavaScript at once.
-const CHUNK: usize = 8 << 20;
+/// The length of the text parsed at once: small, as its buffer stays in wasm memory, which never
+/// shrinks, and each chunk's text is a JavaScript string until the heap collects it.
+const CHUNK: usize = 1 << 20;
+/// The coordinates given to JavaScript at once (8 MB of them): fewer per call made polygon reads
+/// slower.
+const COORDS: usize = 1 << 20;
 
-/// `{ type: "FeatureCollection", features }`, as `wbvector::geojson::to_string` writes it, with
+/// `{ type: "FeatureCollection", features }`, as `terrio::vector::geojson::to_string` writes it, with
 /// strings escaped as JSON requires and property numbers that are not finite written as `null`.
 pub(crate) fn feature_collection(layer: &Layer) -> Result<JsValue, JsError> {
     let mut fc = FeatureCollection::new(layer);
@@ -48,7 +52,7 @@ impl FeatureCollection {
             Some(geometry) => self.g.geometry(geometry),
             None => self.g.shape.push(0),
         }
-        if self.s.len() >= CHUNK || self.g.coords.len() >= CHUNK / 8 {
+        if self.s.len() >= CHUNK || self.g.coords.len() >= COORDS {
             self.chunks.push(&parse(&mut self.s, &mut self.g)?);
         }
         Ok(())
@@ -213,6 +217,9 @@ impl Geometries {
     }
 
     fn geometry(&mut self, g: &Geometry) {
+        if g.is_curved() {
+            return self.geometry(&g.to_linear());
+        }
         match g {
             Geometry::Point(c) => {
                 self.shape.push(1);
@@ -248,6 +255,11 @@ impl Geometries {
                     self.geometry(g);
                 }
             }
+            Geometry::CircularString(_)
+            | Geometry::CompoundCurve(_)
+            | Geometry::CurvePolygon { .. }
+            | Geometry::MultiCurve(_)
+            | Geometry::MultiSurface(_) => unreachable!("linearized above"),
         }
     }
 }

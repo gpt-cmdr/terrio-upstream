@@ -511,6 +511,7 @@ fn translate_pixels(
             valid: valid.as_deref(),
             width: r.cols,
             height: r.rows,
+            row0: 0,
             src_type: r.data_type,
             src_rect: s,
             dst_rect: d,
@@ -577,49 +578,23 @@ fn translate_pixels(
     let grid = Grid { width: ow, height: oh, geo_transform: gt };
     let srs = o.assign_srs.clone().unwrap_or_else(|| ds.crs());
     let mut res = super::build_raster_data(grid, out, bands.len(), out_nodata.first().copied().flatten(), &srs)?;
-    res.complex = ds.complex
-        && matches!(out_type, DataType::I16 | DataType::I32 | DataType::F32 | DataType::F64)
-        && bands.len().is_multiple_of(2)
-        && bands.as_chunks::<2>().0.iter().all(|p| p[0] % 2 == 1 && p[1] == p[0] + 1);
-    // `plan_lazy` sets the items of outputs read from a `LazyRaster` itself, with the overview
-    // selected.
-    res.raster.metadata = translated_items(&ds.raster.metadata, o, win, (r.cols, r.rows), &bands, r.bands, overview);
-    res.band_metadata = if res.complex {
-        bands.as_chunks::<2>().0.iter().map(|p| ds.band_metadata.get((p[0] - 1) / 2).cloned().unwrap_or_default()).collect()
-    } else if ds.complex {
-        bands.iter().map(|&b| ds.band_metadata.get((b - 1) / 2).cloned().unwrap_or_default()).collect()
+    let mut profile = if !ds.complex {
+        let mut p = ds.profile().derive_for_band_subset(&bands);
+        if p.band_metadata.len() < bands.len() {
+            p.band_metadata.resize_with(bands.len(), crate::BandMetadata::default);
+        }
+        p
     } else {
-        bands.iter().map(|&b| ds.band_metadata.get(b - 1).cloned().unwrap_or_default()).collect()
+        ds.profile().derive_for_complex_subset(&bands, out_type)
     };
     let retain_color_tables = retains_color_tables(r.data_type, out_type, o.scale.is_some(), o.exponent.is_some(), nearest, ds.complex);
-    if retain_color_tables {
-        // A copy of palette indices retains each selected band's color table. Band 1's single
-        // source of truth is `res.color_table`; bands 2+ live in `band_metadata[i].color_table`.
-        if let Some(first) = res.band_metadata.first_mut() {
-            first.color_table.clear();
-        }
-        for (out_idx, &src_band) in bands.iter().enumerate() {
-            let table = ds.band_color_table(src_band);
-            if out_idx == 0 {
-                res.color_table = table.to_vec();
-            } else if let Some(md) = res.band_metadata.get_mut(out_idx) {
-                md.color_table = table.to_vec();
-            }
-        }
-    } else {
-        res.color_table.clear();
-        for band in &mut res.band_metadata {
-            band.color_table.clear();
-            if band.color_interp.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("Palette")) {
-                band.color_interp = Some("Gray".into());
-            }
-        }
+    if !retain_color_tables {
+        profile.clear_color_tables();
     }
     if out_type == r.data_type && o.scale.is_none() && o.exponent.is_none() {
-        res.metadata_domains = crate::dataset::selected_nbits(&ds.metadata_domains, &bands);
         // Aggregations such as SUM can leave the source's packed domain.
         // Inherit a width only when every output sample in that band still fits.
-        res.metadata_domains.retain(|(band, _, items)| {
+        profile.metadata_domains.retain(|(band, _, items)| {
             let Some(band) = *band else { return false };
             let Some(maximum) = items
                 .iter()
@@ -637,6 +612,8 @@ fn translate_pixels(
                 _ => false,
             }
         });
+    } else {
+        profile.metadata_domains.clear();
     }
 
     if win != (0., 0., w, h)
@@ -647,14 +624,11 @@ fn translate_pixels(
         || o.exponent.is_some()
         || o.assign_nodata.is_some()
     {
-        for band in &mut res.band_metadata {
-            band.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
-        }
+        profile.strip_band_statistics();
     }
 
-    if o.assign_ullr.is_none() {
-        res.gcps = ds
-            .gcps
+    profile.gcps = if o.assign_ullr.is_none() {
+        ds.gcps
             .iter()
             .cloned()
             .map(|mut g| {
@@ -662,9 +636,15 @@ fn translate_pixels(
                 g.line = (g.line - win.1) * oh as f64 / win.3;
                 g
             })
-            .collect();
-    }
-    res.band_nodata = out_nodata;
+            .collect()
+    } else {
+        Vec::new()
+    };
+    profile.band_nodata = out_nodata;
+    // `plan_lazy` sets the items of outputs read from a `LazyRaster` itself, with the overview
+    // selected.
+    res.raster.metadata = translated_items(&ds.raster.metadata, o, win, (r.cols, r.rows), &bands, r.bands, overview);
+    profile.apply_to(&mut res);
     res.driver = ds.driver;
     Ok(res)
 }
@@ -719,6 +699,11 @@ pub fn translate_lazy_to_file(
     let mut options = options.clone();
     if o.assign_ullr.is_none() {
         src.keep_unreferenced(&mut options, path);
+    }
+    // A COG's writer compresses with a thread's buffers each: under a memory limit, with as many
+    // threads as the limit holds (the file is the same, written more slowly).
+    if options.driver.or_else(|| crate::formats::RasterDriver::for_extension(path)) == Some(crate::formats::RasterDriver::Cog) {
+        return super::strips::with_memory_threads(|| write_lazy(src, o, overview, path, &options, None));
     }
     write_lazy(src, o, overview, path, &options, None)
 }
@@ -827,20 +812,29 @@ fn write_lazy(
     if copy.is_some() {
         header = src.copy_header(header);
     }
-    let mut out = super::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref())?;
+    // Under a memory limit the strips are read in turn on this thread and none waits behind the one
+    // the writer compresses (two strips in flight, not four); the file is the same. A GeoTIFF
+    // too: measured on the 2 GiB 32768-wide UInt16 file, main was killed at 256 MiB and at 512 MiB
+    // took 355 MiB in 4-9 s, against 242-260 MiB in 3.5-6 s in turn.
+    let in_turn = super::strips::strips_in_turn(crate::usable_memory());
+    let mut out = super::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref(), usize::from(!in_turn))?;
     out.write_masked(data, rows, first_mask)?;
     let rest = (oh - rows).div_ceil(rows);
-    super::strips::pipelined(
-        rest,
-        |i| {
-            let y = (i + 1) * rows;
-            let h = rows.min(oh - y);
-            let data = read.rows(src, y, h)?.raster.data;
-            let mask = source_mask.then(|| read.mask_rows(src, y, h)).transpose()?;
-            Ok((data, h, mask))
-        },
-        |_, (data, h, mask)| out.write_masked(data, h, mask),
-    )?;
+    let mut strip = |i: usize| {
+        let y = (i + 1) * rows;
+        let h = rows.min(oh - y);
+        let data = read.rows(src, y, h)?.raster.data;
+        let mask = source_mask.then(|| read.mask_rows(src, y, h)).transpose()?;
+        Ok((data, h, mask))
+    };
+    if in_turn {
+        for i in 0..rest {
+            let (data, h, mask) = strip(i)?;
+            out.write_masked(data, h, mask)?;
+        }
+    } else {
+        super::strips::pipelined(rest, strip, |_, (data, h, mask)| out.write_masked(data, h, mask))?;
+    }
     if let Some(copy) = &copy {
         src.write_overviews(copy, &mut out, source_mask)?;
     }
@@ -1182,6 +1176,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                         valid: None,
                         width: lw,
                         height: lh,
+                        row0: 0,
                         src_type: DataType::U8,
                         src_rect: s,
                         dst_rect: d,
@@ -2390,6 +2385,46 @@ mod tests {
                 assert_eq!(out.raster.data.to_f64_vec(), copied, "{m:?} {window:?}");
             }
         }
+    }
+
+    /// A COG translated under a memory limit, its strips read in turn with fewer threads, is the
+    /// file translated without the limit: its pixels and the overviews computed for it.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_cog_translated_under_a_memory_limit_is_the_file_translated_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (4096usize, 2048usize);
+        let values: Vec<u16> = (0..cols * rows).map(|i| ((i * 31 + i / cols * 7) % 4099) as u16).collect();
+        let cfg = RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let ds = RasterDataset::new(Raster::from_data_native(cfg, RasterData::U16(values)).unwrap(), false);
+        let src = dir.path().join("src.tif").to_str().unwrap().to_string();
+        let options = crate::RasterWriteOptions {
+            driver: Some(crate::formats::RasterDriver::Cog),
+            compression: Some("DEFLATE".into()),
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, &src, &options).unwrap();
+        let (free, capped) = (dir.path().join("free.tif"), dir.path().join("capped.tif"));
+        let (free_path, capped_path) = (free.to_str().unwrap().to_string(), capped.to_str().unwrap().to_string());
+        crate::par::alone(120, move || {
+            let write = |out: &str| {
+                let mut lazy = crate::open_raster_lazy(&src).unwrap();
+                translate_lazy_to_file(&mut lazy, &TranslateOptions::default(), OverviewSelection::Auto, out, &options)
+            };
+            write(&free_path).unwrap();
+            let written = {
+                let _limit = crate::vsi::tests::RssLimit::set(64 << 20);
+                assert!(super::super::strips::strips_in_turn(crate::usable_memory()));
+                // The thread cap applies too, where the pool is larger than the cap.
+                let pool = crate::par::pool_threads();
+                assert!(pool <= 2 || super::super::strips::memory_threads(crate::usable_memory(), pool).is_some());
+                write(&capped_path)
+            };
+            written.unwrap();
+            assert_eq!(std::fs::read(&free_path).unwrap(), std::fs::read(&capped_path).unwrap());
+            assert!(crate::open_raster_lazy(&capped_path).unwrap().overviews().len() >= 2, "the overviews are copied");
+            true
+        });
     }
 
     /// GDAL 3.12+ `gdal_translate` preserves a source's `GMF_PER_DATASET` mask across plain
