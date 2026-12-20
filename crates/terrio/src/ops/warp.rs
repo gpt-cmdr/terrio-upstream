@@ -53,6 +53,7 @@ use crate::{Error, RasterDataset, Result};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod four;
 mod lookup;
 pub mod window;
 
@@ -3832,6 +3833,11 @@ static PER_PIXEL_KERNELS: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static UNIT_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// In tests, samples every pixel of a row in `warp_row_with_batch`'s loop rather than deferring
+/// four-tap pixels to a batch (see `four`), to compare the two.
+#[cfg(test)]
+static NO_BATCH: AtomicBool = AtomicBool::new(false);
+
 /// In tests, transforms every row's corners rather than certifying rows whose pixels all take
 /// the four-tap kernel (see `WarpContext::elides_footprints`), to compare the two.
 #[cfg(test)]
@@ -6199,7 +6205,7 @@ impl WarpContext<'_> {
             match self.resampling {
                 Resampling::Bilinear => {
                     if scales.is_none() && self.is_four_tap(k.xscale, k.yscale) {
-                        self.warp_row_with(c, k, sink, row, None, out, false, |k, _, _, fx, fy, bands, i| {
+                        self.warp_row_with_batch(c, k, sink, row, None, out, false, Some(false), |k, _, _, fx, fy, bands, i| {
                             k.bilinear_unmasked(fx, fy, sink, bands, i)
                         });
                     } else if scales.is_none() {
@@ -6207,7 +6213,7 @@ impl WarpContext<'_> {
                             k.general_unmasked_with(fx, fy, sink, bands, i, |x| Resampling::Bilinear.weight(x))
                         });
                     } else {
-                        self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
+                        self.warp_row_with_batch(c, k, sink, row, scales, out, false, Some(false), |k, _, _, fx, fy, bands, i| {
                             if self.is_four_tap(k.xscale, k.yscale) {
                                 k.bilinear_unmasked(fx, fy, sink, bands, i)
                             } else {
@@ -6217,7 +6223,7 @@ impl WarpContext<'_> {
                     }
                 }
                 Resampling::Cubic => {
-                    self.warp_row_with(c, k, sink, row, scales, out, false, |k, _, _, fx, fy, bands, i| {
+                    self.warp_row_with_batch(c, k, sink, row, scales, out, false, Some(true), |k, _, _, fx, fy, bands, i| {
                         if self.is_four_tap(k.xscale, k.yscale) {
                             k.cubic_unmasked(fx, fy, sink, bands, i)
                         } else {
@@ -6306,6 +6312,30 @@ impl WarpContext<'_> {
         nearest: bool,
         sample_pixel: impl Fn(&Kernel<T>, usize, usize, f64, f64, &mut [&mut [O]], usize) -> bool,
     ) {
+        self.warp_row_with_batch(c, k, sink, row, scales, out, nearest, None, sample_pixel);
+    }
+
+    /// [`Self::warp_row_with`], where `batch` (`Some(cubic)`, for the unmasked bilinear or cubic
+    /// `sample_pixel`) defers the lean loop's pixels of four-tap kernels whose taps all lie in the
+    /// window, then samples them together ([`four::bilinear`], [`four::cubic`]): the values
+    /// `sample_pixel` gives them, in fewer steps.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn warp_row_with_batch<T: crate::pixel::Pixel, O: WarpOut>(
+        &self,
+        c: &Chunk,
+        k: &Kernel<T>,
+        sink: &Sink,
+        row: usize,
+        scales: Option<Vec<(f64, f64)>>,
+        out: &mut RowOut<'_, O>,
+        nearest: bool,
+        batch: Option<bool>,
+        sample_pixel: impl Fn(&Kernel<T>, usize, usize, f64, f64, &mut [&mut [O]], usize) -> bool,
+    ) {
+        #[cfg(test)]
+        let batch = batch.filter(|_| !NO_BATCH.load(Ordering::Relaxed));
+        let mut pending: Vec<four::Pending> = Vec::new();
         // Include stored masks/cutlines as well as nodata, but skip the all-band
         // hot-loop check when this chunk has no validity planes.
         let global_validity = self.global_validity && k.src.valid.iter().any(Option::is_some);
@@ -6385,6 +6415,19 @@ impl WarpContext<'_> {
                         } else {
                             k
                         };
+                        if let Some(cubic) = batch
+                            && self.is_four_tap(k.xscale, k.yscale)
+                            && four::interior(k, px - sxo, py - syo, cubic)
+                        {
+                            pending.push((i as u32, px - sxo, py - syo));
+                            #[cfg(test)]
+                            LEAN_PIXELS.fetch_add(1, Ordering::Relaxed);
+                            #[cfg(test)]
+                            if scales.is_some() {
+                                LEAN_RESCALED_PIXELS.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
                         let found = sample_pixel(k, ix, iy, px - sxo, py - syo, &mut out.bands, i);
                         if nearest
                             && found
@@ -6449,6 +6492,12 @@ impl WarpContext<'_> {
                     }
                 }
             }
+        }
+        match batch {
+            _ if pending.is_empty() => {}
+            Some(true) => four::cubic(k, sink, &pending, &mut out.bands),
+            Some(false) => four::bilinear(k, sink, &pending, &mut out.bands),
+            None => unreachable!("pixels are deferred only to a batch"),
         }
     }
 
@@ -15701,6 +15750,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Held by the tests that set [`NO_BATCH`].
+    static NO_BATCH_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The batched four-tap kernels (`four`, in AVX2 where the CPU has it) give the values of the
+    /// per-pixel unmasked kernels bit for bit: Float32 (sequential sums) and Byte (split sums)
+    /// sources without holes, one and three bands, Float32, Byte and Float64 outputs, NaN,
+    /// -0.0, infinities and huge values in the taps, UTM to Web Mercator and to geographic at
+    /// three zooms, both kernel versions.
+    #[test]
+    fn batched_four_tap_kernels_keep_every_bit() {
+        let _guard = NO_BATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gt = [447_090.0, 10.0, 0.0, 6_022_390.0, 0.0, -10.0];
+        let value = |c: usize, r: usize| -> f64 {
+            match (c * 7 + r * 13) % 397 {
+                1 => f64::NAN,
+                2 => -0.0,
+                3 => f64::INFINITY,
+                4 => -3.0e38,
+                _ if (c / 40 + r / 40).is_multiple_of(2) => 250.0,
+                _ => ((c * 31 + r * 17) % 97) as f64 * 0.37 - 10.0,
+            }
+        };
+        let f32_src = raster(900, 260, gt, 32633, value);
+        let mut three = raster(900, 260, gt, 32633, value);
+        if let RasterData::F32(v) = &mut three.raster.data {
+            let n = v.len();
+            let mut w = v.clone();
+            w.extend(v.iter().map(|x| x * 0.5 + 1.0));
+            w.extend(v.iter().map(|x| 3.0 - x));
+            *v = w;
+            assert_eq!(v.len(), 3 * n);
+        }
+        three.raster.bands = 3;
+        let u8_src = typed_raster(DataType::U8, 900, 260, gt, 32633, |c, r| ((c * 31 + r * 17) % 251) as f64);
+        let mut checked = 0;
+        for (src, out_type) in [(&f32_src, None), (&three, None), (&u8_src, None), (&f32_src, Some(DataType::F64)), (&u8_src, Some(DataType::F32))] {
+            for epsg in [3857, 4326] {
+                let dst = SpatialRef::from_epsg(epsg).unwrap();
+                let native = suggested_grid(900, 260, gt, &SpatialRef::from_epsg(32633).unwrap(), &dst).unwrap().0;
+                for zoom in [0.5, 1.0, 3.0] {
+                    for (version, resampling) in [KernelVersion::Gdal312, KernelVersion::Gdal313]
+                        .into_iter()
+                        .flat_map(|v| [Resampling::Bilinear, Resampling::Cubic].map(|r| (v, r)))
+                    {
+                        let o = WarpOptions {
+                            dst_srs: Some(dst.clone()),
+                            resolution: Some((native[1] * zoom, -native[5] * zoom)),
+                            resampling,
+                            kernel_version: version,
+                            output_type: out_type,
+                            ..Default::default()
+                        };
+                        NO_BATCH.store(true, Ordering::Relaxed);
+                        let plain = warp(&[src], &o);
+                        NO_BATCH.store(false, Ordering::Relaxed);
+                        let (plain, batched) = (plain.unwrap(), warp(&[src], &o).unwrap());
+                        let what = format!("{} bands {:?} to {epsg} x{zoom} {version:?} {resampling:?} {out_type:?}", src.raster.bands, src.raster.data_type);
+                        assert_eq!(value_bits(&plain.raster.data), value_bits(&batched.raster.data), "{what}");
+                        checked += plain.raster.data.len();
+                    }
+                }
+            }
+        }
+        assert!(checked > 5_000_000, "{checked}");
     }
 
     /// `warp_row_with`'s lean loop, which samples a point inside its chunk's window on the first
