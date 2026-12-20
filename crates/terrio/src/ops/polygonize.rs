@@ -841,7 +841,7 @@ mod tests {
                         let got = polygonize(&ds, &o).unwrap();
                         assert_eq!(format!("{:?}", got.schema), format!("{:?}", want.schema));
                         assert_eq!(format!("{:?}", got.features), format!("{:?}", want.features), "{dt:?} {w}x{h} eight={eight}");
-                        let one = crate::par::with_max_threads(Some(1), || polygonize(&ds, &o).unwrap());
+                        let one = crate::par::with_thread_limit(1, || polygonize(&ds, &o).unwrap());
                         assert_eq!(format!("{:?}", one.features), format!("{:?}", got.features), "1T vs NT {dt:?} {w}x{h}");
                         cases += 1;
                     }

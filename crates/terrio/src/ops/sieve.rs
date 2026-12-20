@@ -638,7 +638,7 @@ mod tests {
                             let want = reference::sieve(&ds, &o).unwrap();
                             let got = sieve(&ds, &o).unwrap();
                             assert!(same(&got, &want), "{dt:?} {w}x{h} eight={eight} threshold={threshold}");
-                            let one = crate::par::with_max_threads(Some(1), || sieve(&ds, &o).unwrap());
+                            let one = crate::par::with_thread_limit(1, || sieve(&ds, &o).unwrap());
                             assert!(same(&one, &got), "1T vs NT {dt:?} {w}x{h}");
                             cases += 1;
                         }
