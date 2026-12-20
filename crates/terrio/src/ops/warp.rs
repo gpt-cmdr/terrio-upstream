@@ -866,10 +866,8 @@ impl Approx<'_> {
     ) -> bool {
         let n = x.len();
         let mid = (n - 1) / 2;
-        let dx = (xs[2] - xs[0]) / (x[n - 1] - x[0]);
-        let dy = (ys[2] - ys[0]) / (x[n - 1] - x[0]);
-        let error = ((xs[0] + dx * (x[mid] - x[0])) - xs[1]).abs() + ((ys[0] + dy * (x[mid] - x[0])) - ys[1]).abs();
-        if error > self.max_error {
+        let line = self.line(inv, (x[0], x[mid], x[n - 1]), y[0], n, (xs, ys));
+        if line == Line::Split {
             // The ends and the middle, transformed already, where they are needed.
             let anchors = |x: &mut [f64], y: &mut [f64], ok: &mut [bool], at: &[(usize, usize)]| {
                 for &(i, k) in at {
@@ -931,15 +929,9 @@ impl Approx<'_> {
             }
             return true;
         }
-        if self.check_aliasing && self.base.pointwise(inv) {
-            let step = (x[n - 1] - x[0]) / (n - 1) as f64 / 2.0;
-            let probe = self.base.point(inv, x[0] + step, y[0]);
-            let faithful =
-                probe.is_some_and(|(px, py)| (px - (xs[0] + dx * step)).abs() + (py - (ys[0] + dy * step)).abs() <= self.max_error);
-            if !faithful {
-                return self.exact(inv, x, y, ok, 0..n, &need);
-            }
-        }
+        let Line::Linear { dx, dy } = line else {
+            return self.exact(inv, x, y, ok, 0..n, &need);
+        };
         for i in need.rev() {
             let d = x[i] - x[0];
             x[i] = xs[0] + dx * d;
@@ -947,6 +939,85 @@ impl Approx<'_> {
             ok[i] = true;
         }
         true
+    }
+
+    /// How [`Approx::internal`] treats a row of `n` points from `x0` to `xn` (its middle `xmid`)
+    /// on row `row`, whose ends and middle transform to `(xs, ys)`: split in two
+    /// ([`Line::Split`]), transformed exactly ([`Line::Exact`], the aliasing probe failed), or
+    /// interpolated linearly ([`Line::Linear`]) from `xs[0]`, `ys[0]` with slopes `dx`, `dy` per
+    /// unit of `x`. The one decision, shared by `internal` and [`Approx::span_line`].
+    fn line(&self, inv: bool, (x0, xmid, xn): (f64, f64, f64), row: f64, n: usize, (xs, ys): ([f64; 3], [f64; 3])) -> Line {
+        let dx = (xs[2] - xs[0]) / (xn - x0);
+        let dy = (ys[2] - ys[0]) / (xn - x0);
+        let error = ((xs[0] + dx * (xmid - x0)) - xs[1]).abs() + ((ys[0] + dy * (xmid - x0)) - ys[1]).abs();
+        if error > self.max_error {
+            return Line::Split;
+        }
+        if self.check_aliasing && self.base.pointwise(inv) {
+            let step = (xn - x0) / (n - 1) as f64 / 2.0;
+            let probe = self.base.point(inv, x0 + step, row);
+            let faithful =
+                probe.is_some_and(|(px, py)| (px - (xs[0] + dx * step)).abs() + (py - (ys[0] + dy * step)).abs() <= self.max_error);
+            if !faithful {
+                return Line::Exact;
+            }
+        }
+        Line::Linear { dx, dy }
+    }
+
+    /// The straight line [`Approx::transform_part`] interpolates a whole row of `n` points from
+    /// `x0` (one apart, on row `row`) along, when it interpolates them all along one: point
+    /// `x0 + d` then lands at `(xs0 + dx * d, ys0 + dy * d)`, as `transform_part` computes it.
+    /// `None` when it splits the row, transforms it exactly, or a point fails: the row's values
+    /// are then only known by transforming it.
+    fn span_line(&self, inv: bool, x0: f64, row: f64, n: usize) -> Option<SpanLine> {
+        let mid = (n - 1) / 2;
+        let (xmid, xn) = (x0 + mid as f64, x0 + (n - 1) as f64);
+        // `transform_part`'s conditions for transforming the row exactly.
+        if n <= 5 || x0 == xn || x0 == xmid || self.max_error == 0.0 {
+            return None;
+        }
+        let mut xs = [x0, xmid, xn];
+        let mut ys = [row; 3];
+        let mut oks = [false; 3];
+        if !self.base.transform(inv, &mut xs, &mut ys, &mut oks) || !oks.iter().all(|b| *b) {
+            return None;
+        }
+        match self.line(inv, (x0, xmid, xn), row, n, (xs, ys)) {
+            Line::Linear { dx, dy } => Some(SpanLine { x0, xs0: xs[0], ys0: ys[0], dx, dy }),
+            Line::Split | Line::Exact => None,
+        }
+    }
+}
+
+/// [`Approx::line`]'s decision for a row of points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Line {
+    /// The middle point is too far from the line between the ends: the row is split in two.
+    Split,
+    /// The line passes the middle but not the aliasing probe: the row is transformed exactly.
+    Exact,
+    /// The row is interpolated along the line, with these slopes per unit of `x`.
+    Linear { dx: f64, dy: f64 },
+}
+
+/// A row of points that [`Approx::transform_part`] interpolates along one line (see
+/// [`Approx::span_line`]): point `x` lands at `(xs0 + dx * (x - x0), ys0 + dy * (x - x0))`.
+#[derive(Debug, Clone, Copy)]
+struct SpanLine {
+    x0: f64,
+    xs0: f64,
+    ys0: f64,
+    dx: f64,
+    dy: f64,
+}
+
+impl SpanLine {
+    /// Where point `x` of the row lands.
+    #[inline]
+    fn at(&self, x: f64) -> (f64, f64) {
+        let d = x - self.x0;
+        (self.xs0 + self.dx * d, self.ys0 + self.dy * d)
     }
 }
 
@@ -3761,6 +3832,16 @@ static PER_PIXEL_KERNELS: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static UNIT_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// In tests, transforms every row's corners rather than certifying rows whose pixels all take
+/// the four-tap kernel (see `WarpContext::elides_footprints`), to compare the two.
+#[cfg(test)]
+static NO_ELISION: AtomicBool = AtomicBool::new(false);
+
+/// In tests, the grid-invariant rows whose corners were not transformed (see
+/// `WarpContext::elides_footprints`).
+#[cfg(test)]
+static ELIDED_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(test)]
 thread_local! {
     /// Source pixels taken off every side of a guessed window, in tests.
@@ -5567,12 +5648,8 @@ impl WarpContext<'_> {
             self.t.transform(true, x, y, ok);
             return;
         }
-        const SPAN: i64 = 512;
-        let gt = self.t.dst_gt;
-        let det = gt[1] * gt[5] - gt[2] * gt[4];
-        let offset = (gt[5] * gt[0] - gt[2] * gt[3]) / det;
-        let offset = if (offset - offset.round()).abs() < 1e-7 { offset.round() } else { offset.floor() };
-        let offset = floor_i(offset);
+        const SPAN: i64 = ROW_SPAN;
+        let offset = self.span_offset();
         let begin = floor_i(x[0]);
         let end = begin + x.len() as i64;
         let phase = x[0] - begin as f64;
@@ -5597,6 +5674,133 @@ impl WarpContext<'_> {
             ok[target].copy_from_slice(&valid[need]);
             start += SPAN;
         }
+    }
+
+    /// The world-grid offset of [`Self::transform_row`]'s lattice: its spans start at the columns
+    /// `k * ROW_SPAN - offset`.
+    fn span_offset(&self) -> i64 {
+        let gt = self.t.dst_gt;
+        let det = gt[1] * gt[5] - gt[2] * gt[4];
+        let offset = (gt[5] * gt[0] - gt[2] * gt[3]) / det;
+        let offset = if (offset - offset.round()).abs() < 1e-7 { offset.round() } else { offset.floor() };
+        floor_i(offset)
+    }
+
+    /// Whether [`Self::warp_chunk_rows`] may skip the corners of the rows whose every pixel it
+    /// certifies ([`Self::certified_four`]): a stable bilinear or cubic warp whose pixel scales
+    /// come from corners transformed by the approximate transformer, pointwise.
+    fn elides_footprints(&self) -> bool {
+        #[cfg(test)]
+        if NO_ELISION.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.grid_invariant
+            && matches!(self.resampling, Resampling::Bilinear | Resampling::Cubic)
+            && self.scales_from_corners()
+            && self.approx.max_error > 0.0
+            && self.t.pointwise(true)
+            // A footprint `footprint_scales` would unwrap across the longitude cut is not boxed.
+            && self.longitude_turn().is_none_or(|turn| turn / 2.0 > 2.0 * self.four_box())
+    }
+
+    /// The side of a box of source pixels any footprint inside of which takes the four-tap
+    /// kernel, with a margin: GDAL 3.12's axis-range scales are at least 0.95 up to a width of
+    /// 1/0.95 (and 1 up to 1.05, which rounds to 1); GDAL 3.13's transformed-square scales are
+    /// above 0.5 while the square's edges and diagonals are shorter than 2 (a box of side `s`
+    /// holds none longer than `s * sqrt(2)`: their products stay below 16 for `s` < `sqrt(2)`).
+    fn four_box(&self) -> f64 {
+        match self.kernel_version {
+            KernelVersion::Gdal312 => 1.04,
+            KernelVersion::Gdal313 => 1.4,
+        }
+    }
+
+    /// The spans of [`Self::transform_row`]'s lattice that hold corners `dx..=dx + width` of a
+    /// row: `(start, corners, pixels)`, the span's first column, the corners (from `dx`) it
+    /// transforms, and the pixels (from `dx`) whose two corners its line holds (both up to its
+    /// last column, `start + ROW_SPAN`, which the next span transforms as its first).
+    fn row_spans(&self, dx: usize, width: usize) -> Vec<RowSpan> {
+        let offset = self.span_offset();
+        let (first, end) = (dx as i64, (dx + width) as i64);
+        let mut start = (offset + first).div_euclid(ROW_SPAN) * ROW_SPAN - offset;
+        let mut spans = Vec::new();
+        while start <= end {
+            let rel = |c: i64| (c.clamp(first, end + 1) - first) as usize;
+            spans.push(RowSpan { start, corners: rel(start)..rel(start + ROW_SPAN), pixels: rel(start)..rel(start + ROW_SPAN).min(width) });
+            start += ROW_SPAN;
+        }
+        spans
+    }
+
+    /// The lines [`Self::transform_row`] interpolates corner row `y` along, span by span.
+    fn corner_lines(&self, spans: &[RowSpan], y: usize) -> CornerLines {
+        let lines = spans.iter().map(|s| self.approx.span_line(true, s.start as f64, y as f64, ROW_SPAN as usize + 1)).collect();
+        CornerLines { y, lines, row: None }
+    }
+
+    /// Corner row `lines.y` from column `dx` (`width + 1` corners), as [`Self::corner_row`] gives
+    /// it: a span's corners from its line, as `transform_row` interpolates them, or transformed.
+    fn materialize<'r>(&self, dx: usize, width: usize, spans: &[RowSpan], lines: &'r mut CornerLines) -> &'r CornerRow {
+        let y = lines.y;
+        lines.row.get_or_insert_with(|| {
+            let mut row = CornerRow { x: vec![0.0; width + 1], y: vec![y as f64; width + 1], ok: vec![true; width + 1] };
+            for (span, line) in spans.iter().zip(&lines.lines) {
+                let at = span.corners.clone();
+                if at.is_empty() {
+                    continue;
+                }
+                match line {
+                    Some(line) => {
+                        for i in at {
+                            (row.x[i], row.y[i]) = line.at((dx + i) as f64);
+                        }
+                    }
+                    None => {
+                        let part = self.corner_row(dx + at.start, y, at.len() - 1);
+                        row.x[at.clone()].copy_from_slice(&part.x);
+                        row.y[at.clone()].copy_from_slice(&part.y);
+                        row.ok[at].copy_from_slice(&part.ok);
+                    }
+                }
+            }
+            row
+        })
+    }
+
+    /// Whether every pixel of `pixels` (from `dx`) on the row between corner rows of lines `top`
+    /// and `bottom` surely takes the four-tap kernel, without its footprint: each of its corners
+    /// moves along a straight line as the pixel moves along the span, so the extent of its
+    /// footprint on either axis (the greatest of the corners' coordinates less the least) is a
+    /// convex function of its column, whose greatest value over the span is at its first or last
+    /// pixel. Both within [`Self::four_box`] (by far more than rounding moves them), every pixel
+    /// is. A line with a NaN or infinite term certifies nothing.
+    fn certified_four(&self, dx: usize, pixels: &std::ops::Range<usize>, top: &SpanLine, bottom: &SpanLine) -> bool {
+        let limit = self.four_box();
+        let finite = |l: &SpanLine| [l.x0, l.xs0, l.ys0, l.dx, l.dy].iter().all(|v| v.is_finite());
+        let fits = |p: usize| {
+            let x = (dx + p) as f64;
+            let corners = [top.at(x), top.at(x + 1.0), bottom.at(x), bottom.at(x + 1.0)];
+            // `min` and `max` skip NaN: a corner that is not finite fails here, before them.
+            if !corners.iter().all(|(x, y)| x.is_finite() && y.is_finite()) {
+                return false;
+            }
+            let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+            for (x, y) in corners {
+                (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+            }
+            x1 - x0 <= limit && y1 - y0 <= limit
+        };
+        !pixels.is_empty() && finite(top) && finite(bottom) && fits(pixels.start) && fits(pixels.end - 1)
+    }
+
+    /// Whether every pixel of a row between corner rows of lines `top` and `bottom` is certified
+    /// ([`Self::certified_four`]): then the row shares one kernel at scales (1, 1), as when its
+    /// corners are transformed and every pixel's scales take the four-tap kernel.
+    fn row_certified(&self, dx: usize, spans: &[RowSpan], top: &CornerLines, bottom: &CornerLines) -> bool {
+        spans.iter().enumerate().all(|(k, span)| {
+            span.pixels.is_empty()
+                || matches!((&top.lines[k], &bottom.lines[k]), (Some(t), Some(b)) if self.certified_four(dx, &span.pixels, t, b))
+        })
     }
 
     /// Apply GDAL 3.12.1 axis-range or GDAL 3.13.3 transformed-square scale arithmetic
@@ -5874,11 +6078,57 @@ impl WarpContext<'_> {
             let group = crate::par::chunk_len(nrows, 1);
             let mut rows = rows.into_iter();
             let groups: Vec<Vec<RowOut<O>>> = (0..nrows.div_ceil(group)).map(|_| rows.by_ref().take(group).collect()).collect();
+            #[cfg(test)]
+            let unit_rows = !PER_PIXEL_KERNELS.load(Ordering::Relaxed);
+            #[cfg(not(test))]
+            let unit_rows = true;
+            // The scales of row `row` between corner rows `top` and `bottom`, `None` where one
+            // kernel at scales (1, 1) serves the row.
+            let row_scales = |row: usize, top: &CornerRow, bottom: &CornerRow| {
+                (!(unit_rows && short_edges_suffice && short_edges(top, bottom)))
+                    .then(|| self.scales_between(c.dx, c.dy + row, c.dw, top, bottom))
+                    .filter(|scales| {
+                        !(unit_rows && scales.iter().all(|&(x, y)| (x, y) == (1.0, 1.0) || (four_tap && self.is_four_tap(x, y))))
+                    })
+            };
+            // A row whose every pixel is certified to take the four-tap kernel shares the kernel
+            // at scales (1, 1) without its corners being transformed: the same kernel its
+            // transformed corners give it ([`Self::certified_four`]). Rows of other pixels have
+            // their corners, from the lines where they have them, as `transform_row` gives them.
+            let elide = unit_rows && self.elides_footprints();
+            let spans = if elide { self.row_spans(c.dx, c.dw) } else { Vec::new() };
             crate::par::for_each_owned(groups, |g, outs| {
                 if cancel.is_some_and(Cancellation::is_cancelled) {
                     return;
                 }
                 let base = row_offset + g * group;
+                if elide {
+                    let mut top = self.corner_lines(&spans, c.dy + base);
+                    for (j, mut out) in outs.into_iter().enumerate() {
+                        if cancel.is_some_and(Cancellation::is_cancelled) {
+                            break;
+                        }
+                        let row = base + j;
+                        let mut bottom = self.corner_lines(&spans, c.dy + row + 1);
+                        let scales = if self.row_certified(c.dx, &spans, &top, &bottom) {
+                            #[cfg(test)]
+                            ELIDED_ROWS.fetch_add(1, Ordering::Relaxed);
+                            None
+                        } else {
+                            self.materialize(c.dx, c.dw, &spans, &mut top);
+                            self.materialize(c.dx, c.dw, &spans, &mut bottom);
+                            let (Some(t), Some(b)) = (&top.row, &bottom.row) else { unreachable!("materialized") };
+                            row_scales(row, t, b)
+                        };
+                        #[cfg(test)]
+                        if scales.is_none() {
+                            UNIT_ROWS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        self.warp_row(c, if scales.is_none() { &unit } else { &k }, sink, row, scales, &mut out);
+                        top = bottom;
+                    }
+                    return;
+                }
                 let mut top = self.corner_row(c.dx, c.dy + base, c.dw);
                 for (j, mut out) in outs.into_iter().enumerate() {
                     if cancel.is_some_and(Cancellation::is_cancelled) {
@@ -5886,15 +6136,7 @@ impl WarpContext<'_> {
                     }
                     let row = base + j;
                     let bottom = self.corner_row(c.dx, c.dy + row + 1, c.dw);
-                    #[cfg(test)]
-                    let unit_rows = !PER_PIXEL_KERNELS.load(Ordering::Relaxed);
-                    #[cfg(not(test))]
-                    let unit_rows = true;
-                    let scales = (!(unit_rows && short_edges_suffice && short_edges(&top, &bottom)))
-                        .then(|| self.scales_between(c.dx, c.dy + row, c.dw, &top, &bottom))
-                        .filter(|scales| {
-                            !(unit_rows && scales.iter().all(|&(x, y)| (x, y) == (1.0, 1.0) || (four_tap && self.is_four_tap(x, y))))
-                        });
+                    let scales = row_scales(row, &top, &bottom);
                     #[cfg(test)]
                     if scales.is_none() {
                         UNIT_ROWS.fetch_add(1, Ordering::Relaxed);
@@ -7478,6 +7720,25 @@ struct CornerRow {
     x: Vec<f64>,
     y: Vec<f64>,
     ok: Vec<bool>,
+}
+
+/// The columns of a span of [`WarpContext::transform_row`]'s fixed lattice.
+const ROW_SPAN: i64 = 512;
+
+/// A span of [`WarpContext::transform_row`]'s lattice over a row of pixels (see
+/// [`WarpContext::row_spans`]).
+struct RowSpan {
+    start: i64,
+    corners: std::ops::Range<usize>,
+    pixels: std::ops::Range<usize>,
+}
+
+/// A row of corners as lines, span by span (see [`WarpContext::corner_lines`]), and the corners
+/// themselves once needed ([`WarpContext::materialize`]).
+struct CornerLines {
+    y: usize,
+    lines: Vec<Option<SpanLine>>,
+    row: Option<CornerRow>,
 }
 
 /// The points of a batch of corners ([`SUM_CORNER_BATCH`] columns and the next batch's first).
@@ -15181,6 +15442,265 @@ mod tests {
         assert!(outputs[0].iter().all(|&v| v != -999.0));
         let differ = outputs[0].iter().zip(&outputs[1]).filter(|(a, b)| (*a - *b).abs() > 1e-8).count();
         assert_eq!(differ, 0, "of {} pixels", outputs[0].len());
+    }
+
+    /// The bits of every value of `data`, to compare two warps exactly.
+    fn value_bits(data: &RasterData) -> Vec<u64> {
+        match data {
+            RasterData::F32(v) => v.iter().map(|x| x.to_bits() as u64).collect(),
+            RasterData::F64(v) => v.iter().map(|x| x.to_bits()).collect(),
+            other => other.to_f64_vec().iter().map(|x| x.to_bits()).collect(),
+        }
+    }
+
+    /// Held by the tests that set [`NO_ELISION`].
+    static NO_ELISION_LOCK: Mutex<()> = Mutex::new(());
+
+    /// `warp` with every row's corners transformed, then with rows certified
+    /// (see `WarpContext::elides_footprints`).
+    fn warp_without_and_with_elision(src: &RasterDataset, o: &WarpOptions) -> (RasterDataset, RasterDataset) {
+        NO_ELISION.store(true, Ordering::Relaxed);
+        let plain = warp(&[src], o);
+        NO_ELISION.store(false, Ordering::Relaxed);
+        (plain.unwrap(), warp(&[src], o).unwrap())
+    }
+
+    /// Checks certification against the per-pixel scales on every row of a `width` x `height`
+    /// region: a row certified has every pixel's scales on the four-tap kernel, and the corners
+    /// of a row not certified, from its lines where it has them, are `corner_row`'s bit for bit.
+    /// Returns the rows certified.
+    fn check_elision(ctx: &WarpContext, width: usize, height: usize, what: &str) -> usize {
+        let four = |s: (f64, f64)| ctx.is_four_tap(s.0, s.1);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let spans = ctx.row_spans(0, width);
+        let mut certified = 0;
+        let mut top = ctx.corner_lines(&spans, 0);
+        for row in 0..height {
+            let bottom = ctx.corner_lines(&spans, row + 1);
+            let full = ctx.pixel_scales_row(0, row, width);
+            if ctx.row_certified(0, &spans, &top, &bottom) {
+                certified += 1;
+                for (i, f) in full.iter().enumerate() {
+                    assert!(four(*f), "{what}: pixel ({i}, {row}) certified: {f:?}");
+                }
+            }
+            // A span certified holds only four-tap pixels, whether or not its row is.
+            for (k, span) in spans.iter().enumerate() {
+                if let (Some(t), Some(b)) = (&top.lines[k], &bottom.lines[k])
+                    && ctx.certified_four(0, &span.pixels, t, b)
+                {
+                    for i in span.pixels.clone() {
+                        assert!(four(full[i]), "{what}: pixel ({i}, {row}) of a certified span: {:?}", full[i]);
+                    }
+                }
+            }
+            let corners = ctx.materialize(0, width, &spans, &mut top);
+            let exact = ctx.corner_row(0, row, width);
+            assert_eq!(corners.ok, exact.ok, "{what}: corners {row}");
+            assert_eq!((bits(&corners.x), bits(&corners.y)), (bits(&exact.x), bits(&exact.y)), "{what}: corners {row}");
+            top = bottom;
+        }
+        certified
+    }
+
+    /// The falsifier of footprint elision: a pixel whose footprint is far from the four-tap
+    /// kernel's can lie between pixels whose footprints take it. A 1° geographic grid warped into
+    /// 1 km polar stereographic pixels centred on the north pole (1100 x 600, the pole in the
+    /// middle of pixel (556, 300), 255 columns into a span of `transform_row`'s lattice, whose
+    /// spans start at multiples of 512 of the world grid, here moved by a false easting): on the
+    /// row through the pole, the first and last pixels of the pole's span lie 255 km from it and
+    /// take bilinear's four taps, while the pixel on the pole spans every longitude, which GDAL
+    /// 3.12's kernels downsample. A check of a span's end (or corner) pixels alone would skip
+    /// that footprint. `certified_four` certifies only what the per-pixel scales give the
+    /// four-tap kernel, on every row. A UTM zone at 54° N warped to Web Mercator's suggested grid
+    /// has most of its rows certified; warped to geographic, none: each pixel there covers 1 x 1.7
+    /// source pixels, outside the box `certified_four` holds footprints to.
+    #[test]
+    fn elision_never_certifies_a_footprint_the_four_tap_kernel_does_not_take() {
+        // `elides_footprints` reads `NO_ELISION`, which the parity test sets.
+        let _guard = NO_ELISION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let geographic = SpatialRef::from_epsg(4326).unwrap();
+        let polar =
+            SpatialRef::parse("+proj=stere +lat_0=90 +lat_ts=70 +lon_0=-45 +x_0=256000 +y_0=0 +datum=WGS84 +units=m +no_defs").unwrap();
+        let utm = SpatialRef::from_epsg(32633).unwrap();
+        let utm_gt = [447_090.0, 10.0, 0.0, 6_022_390.0, 0.0, -10.0];
+        for version in [KernelVersion::Gdal312, KernelVersion::Gdal313] {
+            let (src_gt, dst_gt) = ([-180.0, 1.0, 0.0, 90.0, 0.0, -1.0], [-300_500.0, 1000.0, 0.0, 300_500.0, 0.0, -1000.0]);
+            let rw = RegionWarp::new((360, 180), src_gt, &geographic, &polar, dst_gt, Resampling::Bilinear, 0.125, DataType::F32, vec![None], None)
+                .unwrap()
+                .with_kernel_version(version)
+                .with_grid_invariance(true);
+            let ctx = rw.context();
+            assert!(ctx.elides_footprints());
+            let spans = ctx.row_spans(0, 1100);
+            let pole = spans.iter().find(|s| s.pixels.contains(&556)).unwrap();
+            assert_eq!(pole.pixels, 301..813);
+            let full = ctx.pixel_scales_row(0, 300, 1100);
+            let four = |s: (f64, f64)| ctx.is_four_tap(s.0, s.1);
+            let (first, last) = (pole.pixels.start, pole.pixels.end - 1);
+            assert!(four(full[first]) && four(full[last]), "{version:?}: {:?}", (full[first], full[last]));
+            assert_eq!(four(full[556]), version == KernelVersion::Gdal313, "{version:?}: {:?}", full[556]);
+            check_elision(&ctx, 1100, 600, &format!("polar {version:?}"));
+
+            for (epsg, resampling) in [3857, 4326].into_iter().flat_map(|e| [Resampling::Bilinear, Resampling::Cubic].map(|r| (e, r))) {
+                let dst = SpatialRef::from_epsg(epsg).unwrap();
+                let (native, w, h) = suggested_grid(1100, 260, utm_gt, &utm, &dst).unwrap();
+                let rw = RegionWarp::new((1100, 260), utm_gt, &utm, &dst, native, resampling, 0.125, DataType::F32, vec![None], None)
+                    .unwrap()
+                    .with_kernel_version(version)
+                    .with_grid_invariance(true);
+                let ctx = rw.context();
+                let what = format!("UTM to {epsg} {version:?} {resampling:?}");
+                let rows = check_elision(&ctx, w, h, &what);
+                if epsg == 4326 {
+                    assert_eq!(rows, 0, "{what}");
+                } else {
+                    assert!(rows > h / 2, "{what}: {rows} rows of {h}");
+                }
+            }
+        }
+    }
+
+    /// `certified_four` certifies no footprint with a corner that is not finite: `f64::min` and
+    /// `f64::max` skip NaN, so a fold of them alone would box an all-NaN footprint into an empty
+    /// (negative) extent, and a footprint with one NaN corner by its other three.
+    #[test]
+    fn elision_never_certifies_a_footprint_with_a_nan_or_infinite_corner() {
+        let utm = SpatialRef::from_epsg(32633).unwrap();
+        let dst = SpatialRef::from_epsg(3857).unwrap();
+        let utm_gt = [447_090.0, 10.0, 0.0, 6_022_390.0, 0.0, -10.0];
+        let (native, _, _) = suggested_grid(1100, 260, utm_gt, &utm, &dst).unwrap();
+        for version in [KernelVersion::Gdal312, KernelVersion::Gdal313] {
+            let rw = RegionWarp::new((1100, 260), utm_gt, &utm, &dst, native, Resampling::Bilinear, 0.125, DataType::F32, vec![None], None)
+                .unwrap()
+                .with_kernel_version(version)
+                .with_grid_invariance(true);
+            let ctx = rw.context();
+            let line = |ys0: f64| SpanLine { x0: 0.0, xs0: 10.0, ys0, dx: 1.0, dy: 0.0 };
+            let (top, bottom) = (line(10.0), line(11.0));
+            let pixels = 0..512;
+            assert!(ctx.certified_four(0, &pixels, &top, &bottom), "{version:?}");
+            let nan = SpanLine { x0: f64::NAN, xs0: f64::NAN, ys0: f64::NAN, dx: f64::NAN, dy: f64::NAN };
+            let mut cases = vec![("all NaN", nan, nan), ("top NaN", nan, bottom), ("bottom NaN", top, nan)];
+            for (field, value) in [
+                (0, f64::NAN),
+                (1, f64::NAN),
+                (2, f64::NAN),
+                (3, f64::NAN),
+                (4, f64::NAN),
+                (1, f64::INFINITY),
+                (2, f64::NEG_INFINITY),
+                (3, f64::INFINITY),
+                (4, f64::NEG_INFINITY),
+            ] {
+                let mut b = bottom;
+                *[&mut b.x0, &mut b.xs0, &mut b.ys0, &mut b.dx, &mut b.dy][field] = value;
+                cases.push(("one term of bottom", top, b));
+                cases.push(("one term of top", b, top));
+            }
+            let steep = SpanLine { x0: 0.0, xs0: 10.0, ys0: 11.0, dx: f64::MAX, dy: 0.0 };
+            cases.push(("steep line", top, steep));
+            for (what, t, b) in cases {
+                assert!(!ctx.certified_four(0, &pixels, &t, &b), "{version:?} {what}: {t:?} {b:?}");
+            }
+        }
+    }
+
+    /// Rows certified without their corners give the values of rows whose corners are
+    /// transformed, bit for bit: UTM to Web Mercator and to geographic, finer, as fine and
+    /// coarser output grids, both kernel versions, Float32 and Byte sources with nodata holes,
+    /// NaN, signalling NaN, -0.0 and step edges whose cubic overshoot a Byte output clamps, on
+    /// one thread and on many; and near the pole, where lines of corners bend.
+    #[test]
+    fn elided_bilinear_and_cubic_warps_keep_every_bit() {
+        let _guard = NO_ELISION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let snan = f32::from_bits(0x7f80_0001);
+        let value = |c: usize, r: usize| -> f64 {
+            match (c * 7 + r * 13) % 211 {
+                0 => -9999.0,
+                1 => f64::NAN,
+                2 => snan as f64,
+                3 => -0.0,
+                _ if (c / 40 + r / 40).is_multiple_of(2) => 250.0,
+                _ => ((c * 31 + r * 17) % 97) as f64 * 0.37,
+            }
+        };
+        let gt = [447_090.0, 10.0, 0.0, 6_022_390.0, 0.0, -10.0];
+        let mut f32_src = raster(1100, 260, gt, 32633, value);
+        if let RasterData::F32(v) = &mut f32_src.raster.data {
+            for (i, x) in v.iter_mut().enumerate() {
+                if (i % 1100 * 7 + i / 1100 * 13) % 211 == 2 {
+                    *x = snan;
+                }
+            }
+        }
+        f32_src.has_nodata = true;
+        let mut u8_src = typed_raster(DataType::U8, 1100, 260, gt, 32633, |c, r| {
+            let v = value(c, r);
+            if v == -9999.0 {
+                0.0
+            } else if v.is_nan() {
+                7.0
+            } else {
+                v.clamp(0.0, 255.0).round()
+            }
+        });
+        u8_src.raster.nodata = 0.0;
+        u8_src.has_nodata = true;
+        // Without holes: windows without invalid pixels take the unmasked kernels.
+        let smooth = raster(1100, 260, gt, 32633, |c, r| ((c * 31 + r * 17) % 97) as f64 * 0.37);
+        let elided_before = ELIDED_ROWS.load(Ordering::Relaxed);
+        let mut checked = 0;
+        for (src, out_type) in [(&f32_src, None), (&u8_src, None), (&f32_src, Some(DataType::U8)), (&smooth, None)] {
+            for epsg in [3857, 4326] {
+                let dst = SpatialRef::from_epsg(epsg).unwrap();
+                let native = suggested_grid(1100, 260, gt, &SpatialRef::from_epsg(32633).unwrap(), &dst).unwrap().0;
+                for zoom in [0.5, 1.0, 3.0] {
+                    for (version, resampling) in [KernelVersion::Gdal312, KernelVersion::Gdal313]
+                        .into_iter()
+                        .flat_map(|v| [Resampling::Bilinear, Resampling::Cubic].map(|r| (v, r)))
+                    {
+                        let o = WarpOptions {
+                            dst_srs: Some(dst.clone()),
+                            resolution: Some((native[1] * zoom, -native[5] * zoom)),
+                            resampling,
+                            kernel_version: version,
+                            output_type: out_type,
+                            ..Default::default()
+                        };
+                        let (plain, elided) = warp_without_and_with_elision(src, &o);
+                        let what = format!("{:?} to {epsg} x{zoom} {version:?} {resampling:?} {out_type:?}", src.raster.data_type);
+                        assert_eq!(value_bits(&plain.raster.data), value_bits(&elided.raster.data), "{what}");
+                        assert_eq!(plain.geo_transform(), elided.geo_transform(), "{what}");
+                        if zoom == 1.0 && resampling == Resampling::Cubic {
+                            let serial = crate::par::with_thread_limit(1, || warp(&[src], &o)).unwrap();
+                            assert_eq!(value_bits(&serial.raster.data), value_bits(&elided.raster.data), "{what}, one thread");
+                        }
+                        checked += plain.raster.data.len();
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000_000, "{checked}");
+        assert!(ELIDED_ROWS.load(Ordering::Relaxed) > elided_before, "rows were certified");
+
+        let polar_gt = [-1_200_000.0, 4000.0, 0.0, 1_200_000.0, 0.0, -4000.0];
+        let polar = raster(600, 600, polar_gt, 3413, |c, r| ((c * 3 + r * 5) % 251) as f64 - 0.5);
+        let geographic = raster(720, 80, [-180.0, 0.5, 0.0, 90.0, 0.0, -0.5], 4326, |c, r| (c % 37 + r) as f64 * 0.75);
+        for (src, epsg) in [(&polar, 4326), (&geographic, 3413)] {
+            for resampling in [Resampling::Bilinear, Resampling::Cubic] {
+                for version in [KernelVersion::Gdal312, KernelVersion::Gdal313] {
+                    let o = WarpOptions {
+                        dst_srs: Some(SpatialRef::from_epsg(epsg).unwrap()),
+                        resampling,
+                        kernel_version: version,
+                        ..Default::default()
+                    };
+                    let (plain, elided) = warp_without_and_with_elision(src, &o);
+                    assert_eq!(value_bits(&plain.raster.data), value_bits(&elided.raster.data), "to {epsg} {resampling:?} {version:?}");
+                }
+            }
+        }
     }
 
     /// `warp_row_with`'s lean loop, which samples a point inside its chunk's window on the first
