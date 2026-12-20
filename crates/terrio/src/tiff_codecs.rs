@@ -772,7 +772,9 @@ impl ChunkCodec {
                 return Err(invalid(format!("Deflate: chunk of {written} bytes, {} expected", out.len())));
             }
         }
-        if self.predictor == 2 && w > 0 {
+        if self.predictor == 2 && w > 0 && avx2_p2(self.sample.size(), self.spp) {
+            self.unpredict(res.as_buffer(0).as_bytes_mut(), w)?;
+        } else if self.predictor == 2 && w > 0 {
             let (row, spp) = (w * self.spp, self.spp);
             macro_rules! acc {
                 ($($s:ident),*) => {
@@ -1361,17 +1363,428 @@ fn float_planes<const N: usize>(planes: &[u8], out: &mut [u8], wc: usize) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sum_u8_avx2(slice: &[u8]) -> u8 {
+    use std::arch::x86_64::{
+        __m256i, _mm_add_epi8, _mm_extract_epi8, _mm_srli_si128, _mm256_add_epi8, _mm256_castsi256_si128, _mm256_extracti128_si256,
+        _mm256_loadu_si256, _mm256_setzero_si256,
+    };
+    let mut acc = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 32 <= slice.len() {
+        // SAFETY: `i + 32 <= slice.len()`.
+        let v = unsafe { _mm256_loadu_si256(slice.as_ptr().add(i).cast::<__m256i>()) };
+        acc = _mm256_add_epi8(acc, v);
+        i += 32;
+    }
+    let lo = _mm256_castsi256_si128(acc);
+    let hi = _mm256_extracti128_si256::<1>(acc);
+    let mut s = _mm_add_epi8(lo, hi);
+    s = _mm_add_epi8(s, _mm_srli_si128::<8>(s));
+    s = _mm_add_epi8(s, _mm_srli_si128::<4>(s));
+    s = _mm_add_epi8(s, _mm_srli_si128::<2>(s));
+    s = _mm_add_epi8(s, _mm_srli_si128::<1>(s));
+    let mut total = _mm_extract_epi8::<0>(s) as u8;
+    for &b in &slice[i..] {
+        total = total.wrapping_add(b);
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn prefix_sum_u8x32(mut v: std::arch::x86_64::__m256i, carry: &mut u8) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::{
+        _mm_extract_epi8, _mm_set1_epi8, _mm_shuffle_epi8, _mm256_add_epi8, _mm256_castsi256_si128, _mm256_extracti128_si256,
+        _mm256_inserti128_si256, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_slli_si256,
+    };
+    v = _mm256_add_epi8(v, _mm256_slli_si256::<1>(v));
+    v = _mm256_add_epi8(v, _mm256_slli_si256::<2>(v));
+    v = _mm256_add_epi8(v, _mm256_slli_si256::<4>(v));
+    v = _mm256_add_epi8(v, _mm256_slli_si256::<8>(v));
+    let lo128 = _mm256_castsi256_si128(v);
+    let lo_total = _mm_shuffle_epi8(lo128, _mm_set1_epi8(15));
+    let cross = _mm256_inserti128_si256::<1>(_mm256_setzero_si256(), lo_total);
+    v = _mm256_add_epi8(v, cross);
+    let res = _mm256_add_epi8(v, _mm256_set1_epi8(*carry as i8));
+    *carry = _mm_extract_epi8::<15>(_mm256_extracti128_si256::<1>(res)) as u8;
+    res
+}
+
+/// Transposes 4 byte planes `(b0, b1, b2, b3)` (32 bytes each, LSB `b0` to MSB `b3`) into 4
+/// contiguous 32-byte vectors of interleaved 4-byte little-endian samples (`0..8`, `8..16`,
+/// `16..24`, `24..32`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn transpose_4x32_avx2(
+    b0: std::arch::x86_64::__m256i,
+    b1: std::arch::x86_64::__m256i,
+    b2: std::arch::x86_64::__m256i,
+    b3: std::arch::x86_64::__m256i,
+) -> [std::arch::x86_64::__m256i; 4] {
+    use std::arch::x86_64::{
+        _mm256_permute2x128_si256, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
+    };
+    let lo01 = _mm256_unpacklo_epi8(b0, b1);
+    let hi01 = _mm256_unpackhi_epi8(b0, b1);
+    let lo23 = _mm256_unpacklo_epi8(b2, b3);
+    let hi23 = _mm256_unpackhi_epi8(b2, b3);
+    let t0 = _mm256_unpacklo_epi16(lo01, lo23);
+    let t1 = _mm256_unpackhi_epi16(lo01, lo23);
+    let t2 = _mm256_unpacklo_epi16(hi01, hi23);
+    let t3 = _mm256_unpackhi_epi16(hi01, hi23);
+    [
+        _mm256_permute2x128_si256::<0x20>(t0, t1),
+        _mm256_permute2x128_si256::<0x20>(t2, t3),
+        _mm256_permute2x128_si256::<0x31>(t0, t1),
+        _mm256_permute2x128_si256::<0x31>(t2, t3),
+    ]
+}
+
+/// Runtime AVX2 Predictor-3 (`Float32`, `spp == 1`) byte-plane prefix sum + little-endian transpose.
+/// Bit-identical to [`float_planes::<4>`] for every width `wc`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn float_planes_f32_avx2(planes: &[u8], out: &mut [u8], wc: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+    let (p0, p1, p2, p3) = (&planes[..wc], &planes[wc..2 * wc], &planes[2 * wc..3 * wc], &planes[3 * wc..4 * wc]);
+    let mut s0 = 0u8;
+    // SAFETY: AVX2 enabled by target_feature.
+    let mut s1 = unsafe { sum_u8_avx2(p0) };
+    let mut s2 = s1.wrapping_add(unsafe { sum_u8_avx2(p1) });
+    let mut s3 = s2.wrapping_add(unsafe { sum_u8_avx2(p2) });
+
+    let mut v = 0usize;
+    while v + 32 <= wc {
+        // SAFETY: `v + 32 <= wc` for each plane, and `(v + 32) * 4 <= 4 * wc == out.len()`.
+        unsafe {
+            let r0 = prefix_sum_u8x32(_mm256_loadu_si256(p0.as_ptr().add(v).cast::<__m256i>()), &mut s0);
+            let r1 = prefix_sum_u8x32(_mm256_loadu_si256(p1.as_ptr().add(v).cast::<__m256i>()), &mut s1);
+            let r2 = prefix_sum_u8x32(_mm256_loadu_si256(p2.as_ptr().add(v).cast::<__m256i>()), &mut s2);
+            let r3 = prefix_sum_u8x32(_mm256_loadu_si256(p3.as_ptr().add(v).cast::<__m256i>()), &mut s3);
+            let [o0, o1, o2, o3] = transpose_4x32_avx2(r3, r2, r1, r0);
+            let dst = out.as_mut_ptr().add(v * 4);
+            _mm256_storeu_si256(dst.cast::<__m256i>(), o0);
+            _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), o1);
+            _mm256_storeu_si256(dst.add(64).cast::<__m256i>(), o2);
+            _mm256_storeu_si256(dst.add(96).cast::<__m256i>(), o3);
+        }
+        v += 32;
+    }
+    for i in v..wc {
+        s0 = s0.wrapping_add(p0[i]);
+        s1 = s1.wrapping_add(p1[i]);
+        s2 = s2.wrapping_add(p2[i]);
+        s3 = s3.wrapping_add(p3[i]);
+        out[i * 4..i * 4 + 4].copy_from_slice(&[s3, s2, s1, s0]);
+    }
+}
+
+/// Runtime AVX2 Predictor-3 (`Float16`, `spp == 1`) byte-plane prefix sum + little-endian transpose.
+/// Bit-identical to [`float_planes::<2>`] for every width `wc`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn float_planes_f16_avx2(planes: &[u8], out: &mut [u8], wc: usize) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_storeu_si256, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+    };
+    let (p0, p1) = (&planes[..wc], &planes[wc..2 * wc]);
+    let mut s0 = 0u8;
+    // SAFETY: AVX2 enabled by target_feature.
+    let mut s1 = unsafe { sum_u8_avx2(p0) };
+
+    let mut v = 0usize;
+    while v + 32 <= wc {
+        // SAFETY: `v + 32 <= wc` for each plane, and `(v + 32) * 2 <= 2 * wc == out.len()`.
+        unsafe {
+            let r0 = prefix_sum_u8x32(_mm256_loadu_si256(p0.as_ptr().add(v).cast::<__m256i>()), &mut s0);
+            let r1 = prefix_sum_u8x32(_mm256_loadu_si256(p1.as_ptr().add(v).cast::<__m256i>()), &mut s1);
+            let lo = _mm256_unpacklo_epi8(r1, r0);
+            let hi = _mm256_unpackhi_epi8(r1, r0);
+            let o0 = _mm256_permute2x128_si256::<0x20>(lo, hi);
+            let o1 = _mm256_permute2x128_si256::<0x31>(lo, hi);
+            let dst = out.as_mut_ptr().add(v * 2);
+            _mm256_storeu_si256(dst.cast::<__m256i>(), o0);
+            _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), o1);
+        }
+        v += 32;
+    }
+    for i in v..wc {
+        s0 = s0.wrapping_add(p0[i]);
+        s1 = s1.wrapping_add(p1[i]);
+        out[i * 2..i * 2 + 2].copy_from_slice(&[s1, s0]);
+    }
+}
+
+/// Runtime AVX2 Predictor-3 (`Float64`, `spp == 1`) byte-plane prefix sum + little-endian transpose.
+/// Bit-identical to [`float_planes::<8>`] for every width `wc`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn float_planes_f64_avx2(planes: &[u8], out: &mut [u8], wc: usize) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_storeu_si256, _mm256_unpackhi_epi32, _mm256_unpacklo_epi32,
+    };
+    let ps: [&[u8]; 8] = std::array::from_fn(|b| &planes[b * wc..(b + 1) * wc]);
+    let mut s = [0u8; 8];
+    let mut before = 0u8;
+    for b in 0..8 {
+        s[b] = before;
+        if b + 1 < 8 {
+            // SAFETY: AVX2 enabled by target_feature.
+            before = before.wrapping_add(unsafe { sum_u8_avx2(ps[b]) });
+        }
+    }
+
+    let mut v = 0usize;
+    while v + 32 <= wc {
+        // SAFETY: `v + 32 <= wc` for every plane, and `(v + 32) * 8 <= 8 * wc == out.len()`.
+        unsafe {
+            let r0 = prefix_sum_u8x32(_mm256_loadu_si256(ps[0].as_ptr().add(v).cast::<__m256i>()), &mut s[0]);
+            let r1 = prefix_sum_u8x32(_mm256_loadu_si256(ps[1].as_ptr().add(v).cast::<__m256i>()), &mut s[1]);
+            let r2 = prefix_sum_u8x32(_mm256_loadu_si256(ps[2].as_ptr().add(v).cast::<__m256i>()), &mut s[2]);
+            let r3 = prefix_sum_u8x32(_mm256_loadu_si256(ps[3].as_ptr().add(v).cast::<__m256i>()), &mut s[3]);
+            let r4 = prefix_sum_u8x32(_mm256_loadu_si256(ps[4].as_ptr().add(v).cast::<__m256i>()), &mut s[4]);
+            let r5 = prefix_sum_u8x32(_mm256_loadu_si256(ps[5].as_ptr().add(v).cast::<__m256i>()), &mut s[5]);
+            let r6 = prefix_sum_u8x32(_mm256_loadu_si256(ps[6].as_ptr().add(v).cast::<__m256i>()), &mut s[6]);
+            let r7 = prefix_sum_u8x32(_mm256_loadu_si256(ps[7].as_ptr().add(v).cast::<__m256i>()), &mut s[7]);
+            let lo = transpose_4x32_avx2(r7, r6, r5, r4);
+            let hi = transpose_4x32_avx2(r3, r2, r1, r0);
+            let dst = out.as_mut_ptr().add(v * 8);
+            for k in 0..4 {
+                let u_lo = _mm256_unpacklo_epi32(lo[k], hi[k]);
+                let u_hi = _mm256_unpackhi_epi32(lo[k], hi[k]);
+                _mm256_storeu_si256(dst.add(k * 64).cast::<__m256i>(), _mm256_permute2x128_si256::<0x20>(u_lo, u_hi));
+                _mm256_storeu_si256(dst.add(k * 64 + 32).cast::<__m256i>(), _mm256_permute2x128_si256::<0x31>(u_lo, u_hi));
+            }
+        }
+        v += 32;
+    }
+    for i in v..wc {
+        for b in 0..8 {
+            s[b] = s[b].wrapping_add(ps[b][i]);
+        }
+        out[i * 8..i * 8 + 8].copy_from_slice(&[s[7], s[6], s[5], s[4], s[3], s[2], s[1], s[0]]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpredict_p2_u8_spp1_avx2(row: &mut [u8]) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+    let mut carry = 0u8;
+    let mut i = 0usize;
+    while i + 32 <= row.len() {
+        // SAFETY: `i + 32 <= row.len()`.
+        unsafe {
+            let ptr = row.as_mut_ptr().add(i).cast::<__m256i>();
+            let res = prefix_sum_u8x32(_mm256_loadu_si256(ptr), &mut carry);
+            _mm256_storeu_si256(ptr, res);
+        }
+        i += 32;
+    }
+    for x in &mut row[i..] {
+        carry = carry.wrapping_add(*x);
+        *x = carry;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpredict_p2_u8_spp3_avx2(row: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi8, _mm_extract_epi32, _mm_loadu_si128, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_si128,
+        _mm_storel_epi64,
+    };
+    let carry_shuf = _mm_setr_epi8(9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, -1, -1, -1, -1);
+    let mut carry = _mm_setzero_si128();
+    let mut i = 0usize;
+    // Process 4 RGB pixels (12 bytes) per step while 16 bytes remain readable; write exactly 12 bytes
+    // so bytes at `i + 12..` are never clobbered.
+    while i + 16 <= row.len() {
+        // SAFETY: `i + 16 <= row.len()` so 16-byte load and 12-byte store are in-bounds.
+        unsafe {
+            let ptr = row.as_mut_ptr().add(i);
+            let mut v = _mm_loadu_si128(ptr.cast::<__m128i>());
+            v = _mm_add_epi8(v, _mm_slli_si128::<3>(v));
+            v = _mm_add_epi8(v, _mm_slli_si128::<6>(v));
+            let res = _mm_add_epi8(v, carry);
+            carry = _mm_shuffle_epi8(res, carry_shuf);
+            _mm_storel_epi64(ptr.cast::<__m128i>(), res);
+            ptr.add(8).cast::<u32>().write_unaligned(_mm_extract_epi32::<2>(res) as u32);
+        }
+        i += 12;
+    }
+    for j in i.max(3)..row.len() {
+        row[j] = row[j].wrapping_add(row[j - 3]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpredict_p2_u8_spp4_avx2(row: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm_extract_epi32, _mm_shuffle_epi32, _mm256_add_epi8, _mm256_castsi256_si128, _mm256_extracti128_si256,
+        _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_si256, _mm256_storeu_si256,
+    };
+    let mut carry = 0i32;
+    let mut i = 0usize;
+    while i + 32 <= row.len() {
+        // SAFETY: `i + 32 <= row.len()`.
+        unsafe {
+            let ptr = row.as_mut_ptr().add(i).cast::<__m256i>();
+            let mut v = _mm256_loadu_si256(ptr);
+            v = _mm256_add_epi8(v, _mm256_slli_si256::<4>(v));
+            v = _mm256_add_epi8(v, _mm256_slli_si256::<8>(v));
+            let lo_total = _mm_shuffle_epi32::<0xFF>(_mm256_castsi256_si128(v));
+            let cross = _mm256_inserti128_si256::<1>(_mm256_setzero_si256(), lo_total);
+            v = _mm256_add_epi8(v, cross);
+            let res = _mm256_add_epi8(v, _mm256_set1_epi32(carry));
+            carry = _mm_extract_epi32::<3>(_mm256_extracti128_si256::<1>(res));
+            _mm256_storeu_si256(ptr, res);
+        }
+        i += 32;
+    }
+    for j in i.max(4)..row.len() {
+        row[j] = row[j].wrapping_add(row[j - 4]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpredict_p2_u16_spp1_avx2(row: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm_extract_epi16, _mm_setr_epi8, _mm_shuffle_epi8, _mm256_add_epi16, _mm256_castsi256_si128, _mm256_extracti128_si256,
+        _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_set1_epi16, _mm256_setzero_si256, _mm256_slli_si256, _mm256_storeu_si256,
+    };
+    let shuf_last = _mm_setr_epi8(14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15);
+    let mut carry = 0u16;
+    let mut i = 0usize;
+    while i + 32 <= row.len() {
+        // SAFETY: `i + 32 <= row.len()`.
+        unsafe {
+            let ptr = row.as_mut_ptr().add(i).cast::<__m256i>();
+            let mut v = _mm256_loadu_si256(ptr);
+            v = _mm256_add_epi16(v, _mm256_slli_si256::<2>(v));
+            v = _mm256_add_epi16(v, _mm256_slli_si256::<4>(v));
+            v = _mm256_add_epi16(v, _mm256_slli_si256::<8>(v));
+            let lo_total = _mm_shuffle_epi8(_mm256_castsi256_si128(v), shuf_last);
+            let cross = _mm256_inserti128_si256::<1>(_mm256_setzero_si256(), lo_total);
+            v = _mm256_add_epi16(v, cross);
+            let res = _mm256_add_epi16(v, _mm256_set1_epi16(carry as i16));
+            carry = _mm_extract_epi16::<7>(_mm256_extracti128_si256::<1>(res)) as u16;
+            _mm256_storeu_si256(ptr, res);
+        }
+        i += 32;
+    }
+    for chunk in row[i..].as_chunks_mut::<2>().0 {
+        let cur = u16::from_le_bytes(*chunk);
+        carry = carry.wrapping_add(cur);
+        *chunk = carry.to_le_bytes();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpredict_p2_u32_spp1_avx2(row: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm_extract_epi32, _mm_shuffle_epi32, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_extracti128_si256,
+        _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_si256, _mm256_storeu_si256,
+    };
+    let mut carry = 0u32;
+    let mut i = 0usize;
+    while i + 32 <= row.len() {
+        // SAFETY: `i + 32 <= row.len()`.
+        unsafe {
+            let ptr = row.as_mut_ptr().add(i).cast::<__m256i>();
+            let mut v = _mm256_loadu_si256(ptr);
+            v = _mm256_add_epi32(v, _mm256_slli_si256::<4>(v));
+            v = _mm256_add_epi32(v, _mm256_slli_si256::<8>(v));
+            let lo_total = _mm_shuffle_epi32::<0xFF>(_mm256_castsi256_si128(v));
+            let cross = _mm256_inserti128_si256::<1>(_mm256_setzero_si256(), lo_total);
+            v = _mm256_add_epi32(v, cross);
+            let res = _mm256_add_epi32(v, _mm256_set1_epi32(carry as i32));
+            carry = _mm_extract_epi32::<3>(_mm256_extracti128_si256::<1>(res)) as u32;
+            _mm256_storeu_si256(ptr, res);
+        }
+        i += 32;
+    }
+    for chunk in row[i..].as_chunks_mut::<4>().0 {
+        let cur = u32::from_le_bytes(*chunk);
+        carry = carry.wrapping_add(cur);
+        *chunk = carry.to_le_bytes();
+    }
+}
+
+/// Whether the AVX2 predictor kernels run: on x86-64 CPUs with AVX2, unless `TERRIO_SIMD=scalar`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn avx2_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if std::env::var_os("TERRIO_SIMD").is_some_and(|v| v.eq_ignore_ascii_case("scalar")) {
+            return false;
+        }
+        std::arch::is_x86_feature_detected!("avx2")
+    })
+}
+
+/// Whether predictor 2 on samples of `size` bytes, `spp` a pixel, has an AVX2 kernel in use.
+#[inline]
+fn avx2_p2(size: usize, spp: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        matches!((size, spp), (1, 1) | (1, 3) | (1, 4) | (2, 1) | (4, 1)) && avx2_enabled()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (size, spp);
+        false
+    }
+}
+
 /// Undoes a predictor on rows of `w` pixels of `spp` samples of `size` bytes, native-endian:
 /// horizontal differencing (2) or the floating-point predictor (3), whose byte planes give
 /// native-endian samples whatever the file's byte order, through a row of its own, allocated
 /// fallibly. Other predictors leave `data` as it is.
 pub(crate) fn unpredict(data: &mut [u8], w: usize, spp: usize, size: usize, predictor: u16) -> std::io::Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = avx2_enabled();
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+    unpredict_impl(data, w, spp, size, predictor, use_avx2)
+}
+
+/// [`unpredict`], with the AVX2 kernels used or not (`use_avx2` true only where AVX2 was detected).
+fn unpredict_impl(data: &mut [u8], w: usize, spp: usize, size: usize, predictor: u16, use_avx2: bool) -> std::io::Result<()> {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
     let row = w * spp * size;
     if row == 0 {
         return Ok(());
     }
     match predictor {
         2 => {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                let kernel: Option<unsafe fn(&mut [u8])> = match (size, spp) {
+                    (1, 1) => Some(unpredict_p2_u8_spp1_avx2),
+                    (1, 3) => Some(unpredict_p2_u8_spp3_avx2),
+                    (1, 4) => Some(unpredict_p2_u8_spp4_avx2),
+                    (2, 1) => Some(unpredict_p2_u16_spp1_avx2),
+                    (4, 1) => Some(unpredict_p2_u32_spp1_avx2),
+                    _ => None,
+                };
+                if let Some(kernel) = kernel {
+                    for r in data.chunks_exact_mut(row) {
+                        // SAFETY: `use_avx2` is true only where AVX2 was detected.
+                        unsafe { kernel(r) };
+                    }
+                    return Ok(());
+                }
+            }
             for r in data.chunks_exact_mut(row) {
                 macro_rules! acc {
                     ($t:ty) => {{
@@ -1399,6 +1812,16 @@ pub(crate) fn unpredict(data: &mut [u8], w: usize, spp: usize, size: usize, pred
                 // A sample a pixel: each plane's sums as a chain of its own, from a copy of the row.
                 if spp == 1 && matches!(size, 2 | 4 | 8) {
                     tmp.copy_from_slice(r);
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        // SAFETY: `use_avx2` is true only where AVX2 was detected.
+                        match size {
+                            2 => unsafe { float_planes_f16_avx2(&tmp, r, wc) },
+                            4 => unsafe { float_planes_f32_avx2(&tmp, r, wc) },
+                            _ => unsafe { float_planes_f64_avx2(&tmp, r, wc) },
+                        }
+                        continue;
+                    }
                     match size {
                         2 => float_planes::<2>(&tmp, r, wc),
                         4 => float_planes::<4>(&tmp, r, wc),
@@ -2571,5 +2994,68 @@ mod tests {
         codec.unpredict(&mut row, 2).unwrap();
         let values: Vec<f32> = row.as_chunks::<4>().0.iter().map(|c| f32::from_ne_bytes(*c)).collect();
         assert_eq!(values, [1.5, -2.0]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn predictor_unpredict_avx2_matches_scalar_byte_for_byte() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut widths: Vec<usize> = (0..=139).collect();
+        widths.extend([255, 256, 257, 512, 513, 1024]);
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // Predictor 2 across all AVX2-dispatched and fallback (size, spp) combinations.
+        for &(size, spp) in &[(1usize, 1usize), (1, 3), (1, 4), (1, 5), (2, 1), (2, 3), (4, 1), (8, 1)] {
+            for &w in &widths {
+                let rows = if w <= 139 { 3 } else { 2 };
+                let len = rows * w * spp * size;
+                let mut input = vec![0u8; len];
+                for (idx, b) in input.iter_mut().enumerate() {
+                    *b = match idx % 17 {
+                        0 => 0x00,
+                        1 => 0xFF,
+                        2 => 0x80,
+                        3 => 0x7F,
+                        _ => (next_u64() & 0xFF) as u8,
+                    };
+                }
+                let mut scalar_buf = input.clone();
+                let mut avx2_buf = input;
+                unpredict_impl(&mut scalar_buf, w, spp, size, 2, false).unwrap();
+                unpredict_impl(&mut avx2_buf, w, spp, size, 2, true).unwrap();
+                assert_eq!(avx2_buf, scalar_buf, "pred2 unpredict mismatch: size={size}, spp={spp}, w={w}");
+            }
+        }
+
+        // Predictor 3 across F16 (size=2), F32 (size=4), F64 (size=8) for spp=1 and multi-sample spp=3.
+        for &(size, spp) in &[(2usize, 1usize), (4, 1), (8, 1), (4, 3)] {
+            for &w in &widths {
+                let rows = if w <= 139 { 3 } else { 2 };
+                let len = rows * w * spp * size;
+                let mut input = vec![0u8; len];
+                for (idx, b) in input.iter_mut().enumerate() {
+                    *b = match idx % 19 {
+                        0 => 0x00,
+                        1 => 0xFF,
+                        2 => 0x80,
+                        3 => 0x7F,
+                        _ => (next_u64() & 0xFF) as u8,
+                    };
+                }
+                let mut scalar_buf = input.clone();
+                let mut avx2_buf = input;
+                unpredict_impl(&mut scalar_buf, w, spp, size, 3, false).unwrap();
+                unpredict_impl(&mut avx2_buf, w, spp, size, 3, true).unwrap();
+                assert_eq!(avx2_buf, scalar_buf, "pred3 unpredict mismatch: size={size}, spp={spp}, w={w}");
+            }
+        }
     }
 }
