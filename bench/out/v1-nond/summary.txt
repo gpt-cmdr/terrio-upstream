@@ -1,0 +1,22 @@
+case                                  base ms    cand ms   ratio   spread b/c  equality
+nond_dem_utm_bilinear_3857_1t           444.4      470.9   1.060   3.1%/ 0.9%  identical 
+nond_u8_utm_bilinear_3857_1t            465.9      502.0   1.077   0.6%/ 0.5%  identical 
+nond_dem_utm_3b_bilinear_3857_1t        694.8      734.2   1.057   1.4%/ 0.5%  identical 
+nond_u8_utm_3b_bilinear_3857_1t         718.9      758.9   1.056   0.4%/ 1.0%  identical 
+nond_dem_utm_bilinear_3857_8t           102.2      108.3   1.059   0.9%/ 4.3%  identical 
+nond_dem_utm_bilinear_4326_1t           588.1      570.9   0.971   2.6%/ 2.3%  identical 
+nond_u8_utm_bilinear_4326_1t            699.2      671.8   0.961   0.9%/ 1.6%  identical 
+nond_dem_utm_3b_bilinear_4326_1t        927.1      923.5   0.996   1.0%/ 1.0%  identical 
+nond_u8_utm_3b_bilinear_4326_1t        1091.0     1049.4   0.962   2.6%/ 0.3%  identical 
+nond_dem_utm_bilinear_4326_8t           125.7      121.9   0.970  10.2%/ 1.3%  identical 
+nond_dem_utm_cubic_3857_1t              542.9      605.3   1.115   3.2%/ 1.9%  identical 
+nond_u8_utm_cubic_3857_1t               582.4      609.4   1.046   1.4%/ 1.6%  identical 
+nond_dem_utm_3b_cubic_3857_1t           894.7      964.1   1.078   1.9%/ 0.6%  identical 
+nond_u8_utm_3b_cubic_3857_1t            991.6     1032.2   1.041   2.2%/ 2.3%  identical 
+nond_dem_utm_cubic_3857_8t              119.6      124.9   1.044   2.4%/ 1.8%  identical 
+nond_dem_utm_cubic_4326_1t              788.8      776.4   0.984   1.6%/ 0.8%  identical 
+nond_u8_utm_cubic_4326_1t               822.1      810.2   0.986   1.3%/ 1.4%  identical 
+nond_dem_utm_3b_cubic_4326_1t          1274.7     1274.8   1.000   1.7%/ 5.5%  identical 
+nond_u8_utm_3b_cubic_4326_1t           1327.3     1306.7   0.984   1.2%/ 0.8%  identical 
+nond_dem_utm_cubic_4326_8t              179.3      176.0   0.982  10.5%/ 6.9%  identical 
+geomean ratio 1.020 (speedup 0.98x); worst nond_dem_utm_cubic_3857_1t 1.115; best nond_u8_utm_bilinear_4326_1t 0.961

@@ -1,0 +1,13 @@
+rgba_4326.tif 71226 wet cells
+rgba_utm.tif 815534 wet cells
+dem_utm.tif Size is 2937, 3760 1 bands Type=   NoData Value=-9999
+dem_utm_3b.tif Size is 2937, 3760 3 bands Type=Float32   NoData Value=-9999
+u8_utm.tif Size is 2937, 3760 1 bands Type=Byte   NoData Value=0
+u8_utm_3b.tif Size is 2937, 3760 3 bands Type=Byte   NoData Value=0
+polar.tif Size is 3612, 3612 1 bands Type=   NoData Value=-999999
+depth_4326.tif Size is 1788, 3639 1 bands Type=Float32   NoData Value=-9999
+depth_utm.tif Size is 2937, 3760 1 bands Type=Float32   NoData Value=-9999
+rgba_4326.tif Size is 1788, 3639 4 bands Type=Byte 
+rgba_utm.tif Size is 2937, 3760 4 bands Type=Byte 
+PREP_OK
+rc=0

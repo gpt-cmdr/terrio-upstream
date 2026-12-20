@@ -1,0 +1,28 @@
+ef1514ec81a9d1865873815b0f463cbca16bb142
+  --> crates/terrio-cli/Cargo.toml:12:1
+   |
+11 | repository.workspace = true
+   | ----------
+12 | homepage.workspace = true
+   | ^^^^^^^^
+   |
+   = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+  --> crates/terrio/Cargo.toml:17:1
+   |
+16 | repository.workspace = true
+   | ----------
+17 | homepage.workspace = true
+   | ^^^^^^^^
+   |
+   = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+    Finished `release` profile [optimized] target(s) in 7m 52s
+     Running unittests src/lib.rs (/tmp/warp-el-test-target/release/build/terrio/bc4fb7e562615faf/out/terrio-bc4fb7e562615faf)
+
+running 1 test
+test ops::warp::tests::elision_never_certifies_a_footprint_the_four_tap_kernel_does_not_take ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4194 filtered out; finished in 0.26s
+
+rc=0

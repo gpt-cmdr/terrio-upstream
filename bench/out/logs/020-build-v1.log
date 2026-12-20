@@ -1,0 +1,30 @@
+== v1 ef1514ec81a9d1865873815b0f463cbca16bb142 on clb13-slurm
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+warning: `package.homepage` is redundant with `package.repository`
+  --> crates/terrio-cli/Cargo.toml:12:1
+   |
+11 | repository.workspace = true
+   | ----------
+12 | homepage.workspace = true
+   | ^^^^^^^^
+   |
+   = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `terrio-cli` (manifest) generated 1 warning
+warning: `package.homepage` is redundant with `package.repository`
+  --> crates/terrio/Cargo.toml:17:1
+   |
+16 | repository.workspace = true
+   | ----------
+17 | homepage.workspace = true
+   | ^^^^^^^^
+   |
+   = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `terrio` (manifest) generated 1 warning
+   Compiling terrio-crs v0.5.0 (/mnt/fim-nas/jobs/ras-commander/warp-elision-20261220/wt-v1/crates/terrio-crs)
+   Compiling terrio v0.15.0 (/mnt/fim-nas/jobs/ras-commander/warp-elision-20261220/wt-v1/crates/terrio)
+    Finished `release` profile [optimized] target(s) in 4m 19s
+BUILD_OK v1
+rc=0

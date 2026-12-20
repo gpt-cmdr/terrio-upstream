@@ -1,0 +1,60 @@
+1 pmtiles_ras2fim4326_8t base 475.508 ms db8c7b24a44e2cd8
+1 pmtiles_ras2fim4326_8t cand 488.356 ms db8c7b24a44e2cd8
+1 pmtiles_utm_8t base 860.529 ms de433096ead0ff5e
+1 pmtiles_utm_8t cand 867.902 ms de433096ead0ff5e
+1 depthcog_ras2fim4326_8t base 69.118 ms a6f546511f8ae20c
+1 depthcog_ras2fim4326_8t cand 67.677 ms a6f546511f8ae20c
+1 depthcog_utm_8t base 142.778 ms 720cabe53a272b3f
+1 depthcog_utm_8t cand 138.670 ms 720cabe53a272b3f
+1 pmtiles_ras2fim4326_1t base 817.892 ms db8c7b24a44e2cd8
+1 pmtiles_ras2fim4326_1t cand 813.809 ms db8c7b24a44e2cd8
+1 pmtiles_utm_1t base 1615.842 ms de433096ead0ff5e
+1 pmtiles_utm_1t cand 1608.530 ms de433096ead0ff5e
+1 depthcog_ras2fim4326_1t base 234.070 ms a6f546511f8ae20c
+1 depthcog_ras2fim4326_1t cand 236.206 ms a6f546511f8ae20c
+1 depthcog_utm_1t base 587.162 ms 720cabe53a272b3f
+1 depthcog_utm_1t cand 595.292 ms 720cabe53a272b3f
+2 pmtiles_ras2fim4326_8t cand 480.179 ms db8c7b24a44e2cd8
+2 pmtiles_ras2fim4326_8t base 475.995 ms db8c7b24a44e2cd8
+2 pmtiles_utm_8t cand 870.847 ms de433096ead0ff5e
+2 pmtiles_utm_8t base 854.219 ms de433096ead0ff5e
+2 depthcog_ras2fim4326_8t cand 61.442 ms a6f546511f8ae20c
+2 depthcog_ras2fim4326_8t base 64.155 ms a6f546511f8ae20c
+2 depthcog_utm_8t cand 154.659 ms 720cabe53a272b3f
+2 depthcog_utm_8t base 142.029 ms 720cabe53a272b3f
+2 pmtiles_ras2fim4326_1t cand 812.781 ms db8c7b24a44e2cd8
+2 pmtiles_ras2fim4326_1t base 810.962 ms db8c7b24a44e2cd8
+2 pmtiles_utm_1t cand 1563.460 ms de433096ead0ff5e
+2 pmtiles_utm_1t base 1596.499 ms de433096ead0ff5e
+2 depthcog_ras2fim4326_1t cand 233.844 ms a6f546511f8ae20c
+2 depthcog_ras2fim4326_1t base 235.685 ms a6f546511f8ae20c
+2 depthcog_utm_1t cand 583.228 ms 720cabe53a272b3f
+2 depthcog_utm_1t base 582.892 ms 720cabe53a272b3f
+3 pmtiles_ras2fim4326_8t base 471.734 ms db8c7b24a44e2cd8
+3 pmtiles_ras2fim4326_8t cand 488.701 ms db8c7b24a44e2cd8
+3 pmtiles_utm_8t base 848.908 ms de433096ead0ff5e
+3 pmtiles_utm_8t cand 886.240 ms de433096ead0ff5e
+3 depthcog_ras2fim4326_8t base 62.088 ms a6f546511f8ae20c
+3 depthcog_ras2fim4326_8t cand 61.336 ms a6f546511f8ae20c
+3 depthcog_utm_8t base 140.399 ms 720cabe53a272b3f
+3 depthcog_utm_8t cand 136.799 ms 720cabe53a272b3f
+3 pmtiles_ras2fim4326_1t base 797.717 ms db8c7b24a44e2cd8
+3 pmtiles_ras2fim4326_1t cand 795.069 ms db8c7b24a44e2cd8
+3 pmtiles_utm_1t base 1577.556 ms de433096ead0ff5e
+3 pmtiles_utm_1t cand 1577.657 ms de433096ead0ff5e
+3 depthcog_ras2fim4326_1t base 234.377 ms a6f546511f8ae20c
+3 depthcog_ras2fim4326_1t cand 231.739 ms a6f546511f8ae20c
+3 depthcog_utm_1t base 595.614 ms 720cabe53a272b3f
+3 depthcog_utm_1t cand 579.455 ms 720cabe53a272b3f
+case                                  base ms    cand ms   ratio   spread b/c  equality
+pmtiles_ras2fim4326_8t                  475.5      488.4   1.027   0.9%/ 1.7%  identical 
+pmtiles_utm_8t                          854.2      870.8   1.019   1.4%/ 2.1%  identical 
+depthcog_ras2fim4326_8t                  64.2       61.4   0.958  11.0%/10.3%  identical 
+depthcog_utm_8t                         142.0      138.7   0.976   1.7%/12.9%  identical 
+pmtiles_ras2fim4326_1t                  811.0      812.8   1.002   2.5%/ 2.3%  identical 
+pmtiles_utm_1t                         1596.5     1577.7   0.988   2.4%/ 2.9%  identical 
+depthcog_ras2fim4326_1t                 234.4      233.8   0.998   0.7%/ 1.9%  identical 
+depthcog_utm_1t                         587.2      583.2   0.993   2.2%/ 2.7%  identical 
+geomean ratio 0.995 (speedup 1.00x); worst pmtiles_ras2fim4326_8t 1.027; best depthcog_ras2fim4326_8t 0.958
+BENCH_OK base-d
+rc=0

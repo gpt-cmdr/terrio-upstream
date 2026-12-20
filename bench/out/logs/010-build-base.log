@@ -1,0 +1,317 @@
+hint: Using 'master' as the name for the initial branch. This default branch name
+hint: will change to "main" in Git 3.0. To configure the initial branch name
+hint: to use in all of your new repositories, which will suppress this warning,
+hint: call:
+hint:
+hint: 	git config --global init.defaultBranch <name>
+hint:
+hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+hint: 'development'. The just-created branch can be renamed via this command:
+hint:
+hint: 	git branch -m <name>
+hint:
+hint: Disable this message with "git config set advice.defaultBranchName false"
+== base e1fe123d1f46f3165856b43174cec1e60af2db3c on clb13-slurm
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+warning: `package.homepage` is redundant with `package.repository`
+  --> crates/terrio-cli/Cargo.toml:12:1
+   |
+11 | repository.workspace = true
+   | ----------
+12 | homepage.workspace = true
+   | ^^^^^^^^
+   |
+   = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `terrio-cli` (manifest) generated 1 warning
+warning: `package.homepage` is redundant with `package.repository`
+  --> crates/terrio/Cargo.toml:17:1
+   |
+16 | repository.workspace = true
+   | ----------
+17 | homepage.workspace = true
+   | ^^^^^^^^
+   |
+   = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `terrio` (manifest) generated 1 warning
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling libm v0.2.16
+   Compiling autocfg v1.5.1
+   Compiling cfg-if v1.0.5
+   Compiling libc v0.2.191
+   Compiling once_cell v1.21.4
+   Compiling foldhash v0.2.0
+   Compiling simd-adler32 v0.3.10
+   Compiling num-traits v0.2.19
+   Compiling thiserror v2.0.21
+   Compiling hashbrown v0.17.1
+   Compiling adler2 v2.0.1
+   Compiling crc32fast v1.5.2
+   Compiling equivalent v1.0.3
+   Compiling tracing-core v0.1.36
+   Compiling zerocopy v0.8.63
+   Compiling bitflags v2.13.2
+   Compiling pin-project-lite v0.2.19
+   Compiling semver v1.0.28
+   Compiling smallvec v1.16.3
+   Compiling tracing v0.1.44
+   Compiling miniz_oxide v0.9.1
+   Compiling rustc_version v0.4.1
+   Compiling zlib-rs v0.6.9
+   Compiling rustversion v1.0.23
+   Compiling crossbeam-utils v0.8.23
+   Compiling bytes v1.12.2
+   Compiling num-integer v0.1.47
+   Compiling byteorder v1.5.0
+   Compiling serde_core v1.0.230
+   Compiling zmij v1.0.23
+   Compiling crossbeam-epoch v0.9.21
+   Compiling num-complex v0.4.6
+   Compiling syn v2.0.119
+   Compiling syn v3.0.10
+   Compiling flate2 v1.1.11
+   Compiling jxl-bitstream v1.1.0
+   Compiling memchr v2.8.4
+   Compiling crossbeam-deque v0.8.8
+   Compiling allocator-api2 v0.2.21
+   Compiling rayon-core v1.13.0
+   Compiling zerocopy-derive v0.8.63
+   Compiling zeroize_derive v1.5.0
+   Compiling scopeguard v1.2.0
+   Compiling thiserror-impl v2.0.21
+   Compiling serde_derive v1.0.230
+   Compiling hashbrown v0.16.1
+   Compiling jxl-oxide-common v1.0.0
+   Compiling jxl-grid v0.6.2
+   Compiling log v0.4.34
+   Compiling getrandom v0.4.4
+   Compiling parking_lot_core v0.9.12
+   Compiling itoa v1.0.18
+   Compiling zeroize v1.9.1
+   Compiling getrandom v0.3.4
+   Compiling version_check v0.9.5
+   Compiling ahash v0.8.12
+   Compiling jxl-coding v1.0.1
+   Compiling num-bigint v0.5.1
+   Compiling jxl-threadpool v1.0.0
+   Compiling matrixmultiply v0.3.11
+   Compiling serde v1.0.230
+   Compiling half v2.7.1
+   Compiling heapless v0.9.4
+   Compiling robust v1.2.0
+   Compiling twox-hash v2.1.5
+   Compiling either v1.19.0
+   Compiling typenum v1.20.1
+   Compiling arrow-buffer v60.2.0
+   Compiling rayon v1.12.0
+   Compiling hybrid-array v0.4.15
+   Compiling rustls-pki-types v1.15.1
+   Compiling lock_api v0.4.14
+   Compiling hash32 v0.3.1
+   Compiling indexmap v2.14.2
+   Compiling iana-time-zone v0.1.65
+   Compiling fearless_simd v1.2.0
+   Compiling bytemuck v1.25.2
+   Compiling rawpointer v0.2.1
+   Compiling stable_deref_trait v1.2.1
+   Compiling zrip-core v0.14.7
+   Compiling arrow-schema v60.2.0
+   Compiling chrono v0.4.46
+   Compiling parking_lot v0.12.5
+   Compiling arrow-data v60.2.0
+   Compiling jxl-modular v0.11.3
+   Compiling jxl-image v0.13.0
+   Compiling ordered-float v5.5.1
+   Compiling memmap2 v0.9.12
+   Compiling cmov v0.5.4
+   Compiling rustix v1.1.6
+   Compiling serde_json v1.0.157
+   Compiling rstar v0.14.0
+   Compiling ctutils v0.4.8
+   Compiling jxl-vardct v0.11.1
+   Compiling arrow-array v60.2.0
+   Compiling zrip-decode v0.8.25
+   Compiling zrip-encode v0.10.11
+   Compiling ndarray v0.17.2
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling spade v2.15.1
+   Compiling approx v0.5.1
+   Compiling flatbuffers v25.12.19
+   Compiling find-msvc-tools v0.1.14
+   Compiling untrusted v0.9.0
+   Compiling alloc-no-stdlib v2.0.4
+   Compiling thiserror v1.0.69
+   Compiling const-oid v0.10.2
+   Compiling linux-raw-sys v0.12.1
+   Compiling rustls v0.23.49
+   Compiling shlex v2.0.1
+   Compiling alloc-no-stdlib v3.0.0
+   Compiling siphasher v1.0.4
+   Compiling httparse v1.10.1
+   Compiling cc v1.8.0
+   Compiling phf_shared v0.11.3
+   Compiling alloc-stdlib v0.3.0
+   Compiling digest v0.11.3
+   Compiling geo-types v0.7.21
+   Compiling alloc-stdlib v0.2.4
+   Compiling rustls-webpki v0.103.16
+   Compiling arrow-cmp v60.2.0
+   Compiling zrip v0.8.35
+   Compiling jxl-frame v0.13.3
+   Compiling safe_arch v1.2.0
+   Compiling lz4_flex v0.14.2
+   Compiling encoding_rs v0.8.44
+   Compiling constant_time_eq v0.6.1
+   Compiling thiserror-impl v1.0.69
+   Compiling derive_more-impl v2.1.1
+   Compiling num-bigint v0.4.8
+   Compiling flatbuffers v24.12.23
+   Compiling i_float v5.0.0
+   Compiling geozero v0.15.1
+   Compiling heck v0.5.0
+   Compiling rand_core v0.10.1
+   Compiling anyhow v1.0.104
+   Compiling zune-core v0.5.4
+   Compiling base64 v0.23.1
+   Compiling simdutf8 v0.1.5
+   Compiling cfg_aliases v0.2.2
+   Compiling snap v1.1.2
+   Compiling subtle v2.6.1
+   Compiling paste v1.0.15
+   Compiling fastrand v2.5.0
+   Compiling bitflags v1.3.2
+   Compiling byteorder-lite v0.1.0
+   Compiling quick-error v2.0.1
+   Compiling tempfile v3.27.0
+   Compiling image-webp v0.2.5
+   Compiling nix v0.32.0
+   Compiling zune-jpeg v0.5.15
+   Compiling i_shape v5.0.0
+   Compiling strum_macros v0.27.2
+   Compiling num-rational v0.4.2
+   Compiling wide v1.7.1
+   Compiling terrio-crs v0.5.0 (/mnt/fim-nas/jobs/ras-commander/warp-elision-20261220/wt-base/crates/terrio-crs)
+   Compiling arrow-select v60.2.0
+   Compiling brotli-decompressor v5.0.3
+   Compiling rusty_av1d v1.3.0
+   Compiling brotli-decompressor v6.4.2
+   Compiling phf v0.11.3
+   Compiling jxl-color v0.11.0
+   Compiling lz4_flex v0.11.6
+   Compiling hdf5-core v0.12.1
+   Compiling hdf5-core v0.13.0
+   Compiling http v1.5.0
+   Compiling lru v0.16.4
+   Compiling whichever-macros v0.7.3
+   Compiling atomig-macro v0.4.0
+   Compiling zerocopy-derive v0.7.35
+   Compiling num-derive v0.4.2
+   Compiling proc-macro-error-attr3 v3.1.1
+   Compiling gungraun-macros v0.10.1
+   Compiling geographiclib-rs v0.2.7
+   Compiling lru v0.19.0
+   Compiling pco v1.1.0
+   Compiling byte-slice-cast v1.2.3
+   Compiling i_key_sort v0.12.0
+   Compiling fax v0.2.7
+   Compiling lerc-core v0.5.2
+   Compiling i_tree v0.20.0
+   Compiling multiversion_no_op v1.0.0
+   Compiling cpufeatures v0.3.1
+   Compiling bincode-next v3.1.2
+   Compiling gungraun-common v0.1.0
+   Compiling minimal-lexical v0.2.1
+   Compiling rand_core v0.6.4
+   Compiling core_detect v1.0.0
+   Compiling weezl v0.1.12
+   Compiling ras-commander-fast-hdf v0.5.2
+   Compiling nom v7.1.3
+   Compiling tiff v0.11.3
+   Compiling rand_xoshiro v0.6.0
+   Compiling sha2 v0.11.3
+   Compiling i_overlay v9.2.1
+   Compiling av-data v0.4.4
+   Compiling proc-macro-error3 v3.1.1
+   Compiling whichever v0.7.3
+   Compiling hdf5-reader v0.13.0
+   Compiling zerocopy v0.7.35
+   Compiling atomig v0.4.3
+   Compiling ureq-proto v0.7.2
+   Compiling hdf5-reader v0.12.1
+   Compiling jxl-render v0.12.4
+   Compiling brotli v9.1.5
+   Compiling oem_cp v2.1.2
+   Compiling wbprojection v0.3.3
+   Compiling strum v0.27.2
+   Compiling arrow-ipc v60.2.0
+   Compiling jxl-jbr v0.2.1
+   Compiling derive_more v2.1.1
+   Compiling rand v0.10.3
+   Compiling rand_pcg v0.10.2
+   Compiling geo-traits v0.3.0
+   Compiling either-or-both v0.3.1
+   Compiling webpki-roots v1.0.12
+   Compiling graviola v0.4.6
+   Compiling netcdf-core v0.13.0
+   Compiling rapidhash v4.5.1
+   Compiling roxmltree v0.21.1
+   Compiling filetime v0.2.29
+   Compiling raw-cpuid v11.6.0
+   Compiling miniz_oxide v0.8.9
+   Compiling fdeflate v0.3.7
+   Compiling assert_matches v1.5.0
+   Compiling seq-macro v0.3.6
+   Compiling pastey v0.2.3
+   Compiling float_next_after v2.0.0
+   Compiling percent-encoding v2.3.2
+   Compiling gungraun v0.20.1
+   Compiling static_assertions v1.1.0
+   Compiling ryu v1.0.23
+   Compiling unty-next v0.1.2
+   Compiling sif-itree v0.4.1
+   Compiling utf8-zero v0.8.1
+   Compiling web-time v1.1.0
+   Compiling terrio v0.15.0 (/mnt/fim-nas/jobs/ras-commander/warp-elision-20261220/wt-base/crates/terrio)
+   Compiling better_io v0.2.0
+   Compiling sprintf v0.1.4
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling dtype_dispatch v0.2.1
+   Compiling to_method v1.1.0
+   Compiling bin-rs v0.1.0
+   Compiling typed-path v0.13.0
+   Compiling openjp2 v0.6.1
+   Compiling webp-rust v0.5.0
+   Compiling zip v9.9.0
+   Compiling parquet v60.2.0
+   Compiling flatgeobuf v6.0.1
+   Compiling acadrust v0.6.9
+   Compiling ureq v3.6.0
+   Compiling geo v0.34.0
+   Compiling rustls-graviola v0.4.6
+   Compiling png v0.18.1
+   Compiling e57 v0.11.15
+   Compiling tar v0.4.46
+   Compiling netcdf-reader v0.13.0
+   Compiling gungraun-runner v0.20.1
+   Compiling jxl-oxide v0.12.6
+   Compiling lzma-rust2 v0.26.1
+   Compiling lerc-writer v0.5.2
+   Compiling lerc-reader v0.5.2
+   Compiling hmac v0.13.0
+   Compiling delaunator v1.1.0
+   Compiling quick-xml v0.42.0
+   Compiling rust-hdf5 v0.8.4
+   Compiling laz v0.14.0
+   Compiling rust-aec v0.1.1
+   Compiling jpeg-decoder v0.3.2
+   Compiling weezl v0.2.1
+   Compiling webpki-root-certs v1.0.12
+   Compiling jpeg-encoder v0.7.1
+    Finished `release` profile [optimized] target(s) in 7m 26s
+BUILD_OK base
+rc=0

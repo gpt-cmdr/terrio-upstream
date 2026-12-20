@@ -1,0 +1,8 @@
+pmtiles_ras2fim4326_8t ; 8 ; pmtiles --file rgba_4326.tif --iters 7
+pmtiles_utm_8t ; 8 ; pmtiles --file rgba_utm.tif --iters 7
+depthcog_ras2fim4326_8t ; 8 ; depthcog --file depth_4326.tif --iters 7
+depthcog_utm_8t ; 8 ; depthcog --file depth_utm.tif --iters 7
+pmtiles_ras2fim4326_1t ; 1 ; pmtiles --file rgba_4326.tif --iters 3
+pmtiles_utm_1t ; 1 ; pmtiles --file rgba_utm.tif --iters 3
+depthcog_ras2fim4326_1t ; 1 ; depthcog --file depth_4326.tif --iters 3
+depthcog_utm_1t ; 1 ; depthcog --file depth_utm.tif --iters 3

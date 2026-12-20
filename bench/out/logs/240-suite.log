@@ -1,0 +1,52 @@
+== serial
+test result: ok. 200 passed; 0 failed; 0 ignored; 0 measured; 3995 filtered out; finished in 18.85s
+
+== parallel 1
+test ops::warp::tests::elision_never_certifies_a_footprint_the_four_tap_kernel_does_not_take ... FAILED
+test ops::warp::tests::elision_never_certifies_a_footprint_with_a_nan_or_infinite_corner ... ok
+test ops::warp::tests::finite_longitude_edges_keep_interpolation_inside_the_stored_columns ... ok
+test ops::warp::tests::floating_mode_uses_overlap_weights_and_keeps_equal_weight_ties ... ok
+test ops::warp::tests::general_kernel_weights_wide_and_narrow_footprints_alike ... ok
+--
+thread 'ops::warp::tests::elision_never_certifies_a_footprint_the_four_tap_kernel_does_not_take' (3014039) panicked at crates/terrio/src/ops/warp.rs:15532:13:
+assertion failed: ctx.elides_footprints()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+--
+test result: FAILED. 199 passed; 1 failed; 0 ignored; 0 measured; 3995 filtered out; finished in 5.79s
+
+error: test failed, to rerun pass `-p terrio --lib`
+== parallel 2
+test ops::warp::tests::elision_never_certifies_a_footprint_the_four_tap_kernel_does_not_take ... FAILED
+test ops::warp::tests::elision_never_certifies_a_footprint_with_a_nan_or_infinite_corner ... ok
+test ops::warp::tests::finite_longitude_edges_keep_interpolation_inside_the_stored_columns ... ok
+test ops::warp::tests::floating_mode_uses_overlap_weights_and_keeps_equal_weight_ties ... ok
+test ops::warp::tests::general_kernel_weights_wide_and_narrow_footprints_alike ... ok
+--
+thread 'ops::warp::tests::elision_never_certifies_a_footprint_the_four_tap_kernel_does_not_take' (3021899) panicked at crates/terrio/src/ops/warp.rs:15532:13:
+assertion failed: ctx.elides_footprints()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+--
+test result: FAILED. 199 passed; 1 failed; 0 ignored; 0 measured; 3995 filtered out; finished in 5.77s
+
+error: test failed, to rerun pass `-p terrio --lib`
+== parallel 3
+test ops::warp::tests::elision_never_certifies_a_footprint_the_four_tap_kernel_does_not_take ... FAILED
+test ops::warp::tests::elision_never_certifies_a_footprint_with_a_nan_or_infinite_corner ... ok
+test ops::warp::tests::finite_longitude_edges_keep_interpolation_inside_the_stored_columns ... ok
+test ops::warp::tests::floating_mode_uses_overlap_weights_and_keeps_equal_weight_ties ... ok
+test ops::warp::tests::general_kernel_weights_wide_and_narrow_footprints_alike ... ok
+--
+thread 'ops::warp::tests::elision_never_certifies_a_footprint_the_four_tap_kernel_does_not_take' (3030675) panicked at crates/terrio/src/ops/warp.rs:15532:13:
+assertion failed: ctx.elides_footprints()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+--
+test result: FAILED. 199 passed; 1 failed; 0 ignored; 0 measured; 3995 filtered out; finished in 6.02s
+
+error: test failed, to rerun pass `-p terrio --lib`
+rc=101

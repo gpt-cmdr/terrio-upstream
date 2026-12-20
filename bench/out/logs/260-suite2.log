@@ -1,0 +1,15 @@
+== v1 ee1cf360704e0227570079feea67d47e9acd0f9c
+test result: ok. 200 passed; 0 failed; 0 ignored; 0 measured; 3995 filtered out; finished in 6.05s
+
+test result: ok. 200 passed; 0 failed; 0 ignored; 0 measured; 3995 filtered out; finished in 6.01s
+
+test result: ok. 200 passed; 0 failed; 0 ignored; 0 measured; 3995 filtered out; finished in 5.88s
+
+== v2 f5db9a4e3fb4608aa5dc9d7ca993b94cfeb79e12
+test result: ok. 201 passed; 0 failed; 0 ignored; 0 measured; 3995 filtered out; finished in 6.85s
+
+test result: ok. 201 passed; 0 failed; 0 ignored; 0 measured; 3995 filtered out; finished in 6.39s
+
+test result: ok. 201 passed; 0 failed; 0 ignored; 0 measured; 3995 filtered out; finished in 6.54s
+
+rc=0

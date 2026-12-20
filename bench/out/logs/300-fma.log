@@ -1,0 +1,10 @@
+/mnt/fim-nas/jobs/ras-commander/warp-elision-20261220/queue/running-300-fma.sh.run: line 2: objdump: command not found
+base vfmadd/vfmsub/vfnm in whole binary: 0
+/mnt/fim-nas/jobs/ras-commander/warp-elision-20261220/queue/running-300-fma.sh.run: line 2: objdump: command not found
+v1 vfmadd/vfmsub/vfnm in whole binary: 0
+/mnt/fim-nas/jobs/ras-commander/warp-elision-20261220/queue/running-300-fma.sh.run: line 2: objdump: command not found
+v2 vfmadd/vfmsub/vfnm in whole binary: 0
+v2 four::*_avx2 functions:
+/mnt/fim-nas/jobs/ras-commander/warp-elision-20261220/queue/running-300-fma.sh.run: line 4: objdump: command not found
+vector mul/add/sub/div: 0  fma: 0
+rc=0

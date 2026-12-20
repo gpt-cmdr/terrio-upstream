@@ -1,0 +1,17 @@
+objdump: /mnt/fim-nas/jobs/ras-commander/terrio-conformance-20261218/mamba/envs/gdal313/bin/x86_64-conda-linux-gnu-objdump
+base vfmadd/vfmsub/vfnm in whole binary: 267
+v1 vfmadd/vfmsub/vfnm in whole binary: 267
+v2 vfmadd/vfmsub/vfnm in whole binary: 267
+v2 four::*_avx2 functions:
+0000000003239c60 <terrio::ops::warp::four::cubic_avx2::<i8, i8>>:
+000000000323cab0 <terrio::ops::warp::four::cubic_avx2::<i8, f64>>:
+000000000323ed60 <terrio::ops::warp::four::cubic_avx2::<f64, f64>>:
+0000000003240f90 <terrio::ops::warp::four::cubic_avx2::<f32, f64>>:
+0000000003243210 <terrio::ops::warp::four::cubic_avx2::<f32, f32>>:
+00000000032454a0 <terrio::ops::warp::four::cubic_avx2::<u8, f64>>:
+0000000003247750 <terrio::ops::warp::four::cubic_avx2::<u8, u8>>:
+000000000324a380 <terrio::ops::warp::four::cubic_avx2::<i32, f64>>:
+000000000324c600 <terrio::ops::warp::four::cubic_avx2::<i32, i32>>:
+000000000324f3c0 <terrio::ops::warp::four::cubic_avx2::<u32, f64>>:
+vector mul/add/sub/div: 2412  fma: 0
+rc=0

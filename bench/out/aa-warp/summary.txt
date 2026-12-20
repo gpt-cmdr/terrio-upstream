@@ -1,0 +1,42 @@
+case                                  base ms    cand ms   ratio   spread b/c  equality
+f32_1b_bilinear_3857_8t                 136.2      136.6   1.003  12.0%/16.5%  identical 
+f32_3b_bilinear_3857_8t                 294.9      268.0   0.909  10.6%/ 1.1%  identical 
+u8_1b_bilinear_3857_8t                  138.4      134.9   0.975   3.8%/16.9%  identical 
+u8_3b_bilinear_3857_8t                  263.6      257.2   0.976   1.5%/12.2%  identical 
+f32_1b_bilinear_3857_1t                 658.5      651.9   0.990   4.3%/ 2.6%  identical 
+f32_3b_bilinear_3857_1t                1165.1     1194.6   1.025   0.7%/ 1.6%  identical 
+u8_1b_bilinear_3857_1t                  678.4      667.2   0.983   2.9%/ 2.7%  identical 
+u8_3b_bilinear_3857_1t                 1214.8     1221.8   1.006   1.8%/ 2.3%  identical 
+f32_1b_bilinear_4326_8t                 160.9      159.2   0.990  12.0%/ 0.5%  identical 
+f32_3b_bilinear_4326_8t                 350.5      352.9   1.007   1.0%/12.3%  identical 
+u8_1b_bilinear_4326_8t                  161.5      175.9   1.090  11.5%/12.9%  identical 
+u8_3b_bilinear_4326_8t                  359.8      332.3   0.924  10.2%/ 0.8%  identical 
+f32_1b_bilinear_4326_1t                 777.0      782.1   1.007   1.4%/ 1.9%  identical 
+f32_3b_bilinear_4326_1t                1663.5     1673.4   1.006   0.6%/ 0.5%  identical 
+u8_1b_bilinear_4326_1t                  788.1      779.5   0.989   2.6%/ 3.0%  identical 
+u8_3b_bilinear_4326_1t                 1627.2     1679.1   1.032   2.9%/ 5.9%  identical 
+f32_1b_cubic_3857_8t                    167.5      165.4   0.988  14.9%/ 0.9%  identical 
+f32_3b_cubic_3857_8t                    360.4      360.8   1.001   1.8%/ 1.0%  identical 
+u8_1b_cubic_3857_8t                     164.2      164.6   1.002  13.8%/11.3%  identical 
+u8_3b_cubic_3857_8t                     385.0      354.7   0.922   8.7%/ 0.8%  identical 
+f32_1b_cubic_3857_1t                    818.9      816.4   0.997   0.7%/ 3.6%  identical 
+f32_3b_cubic_3857_1t                   1702.4     1705.9   1.002   1.3%/ 1.6%  identical 
+u8_1b_cubic_3857_1t                     840.0      828.6   0.986   1.9%/ 0.5%  identical 
+u8_3b_cubic_3857_1t                    1742.5     1764.0   1.012   1.2%/ 1.7%  identical 
+f32_1b_cubic_4326_8t                    197.7      197.6   0.999  11.6%/12.2%  identical 
+f32_3b_cubic_4326_8t                    457.9      456.0   0.996  13.3%/ 9.5%  identical 
+u8_1b_cubic_4326_8t                     202.9      190.9   0.941   8.4%/ 2.8%  identical 
+u8_3b_cubic_4326_8t                     435.8      461.9   1.060   1.0%/ 9.7%  identical 
+f32_1b_cubic_4326_1t                   1003.7      988.4   0.985   2.2%/ 3.0%  identical 
+f32_3b_cubic_4326_1t                   2263.3     2252.7   0.995   0.6%/ 5.2%  identical 
+u8_1b_cubic_4326_1t                     989.6      976.6   0.987   2.3%/ 1.3%  identical 
+u8_3b_cubic_4326_1t                    2261.8     2263.9   1.001   1.6%/ 5.8%  identical 
+polar_bilinear_4326_8t                   72.8       74.3   1.020  16.1%/14.2%  identical 
+polar_bilinear_4326_1t                  344.0      346.9   1.008   1.9%/ 2.7%  identical 
+polar_cubic_4326_8t                     139.5      148.5   1.064  21.2%/12.2%  identical 
+polar_cubic_4326_1t                     712.0      712.4   1.001   1.2%/ 6.8%  identical 
+f32_1b_bilinear_3857_8t_kv313           122.3      122.6   1.002  10.0%/15.4%  identical 
+f32_1b_cubic_3857_8t_kv313              152.7      152.0   0.996   2.6%/ 3.4%  identical 
+f32_1b_bilinear_3857_1t_kv313           563.6      567.3   1.007   1.4%/ 2.3%  identical 
+f32_1b_cubic_3857_1t_kv313              732.1      727.6   0.994   2.5%/ 2.1%  identical 
+geomean ratio 0.996 (speedup 1.00x); worst u8_1b_bilinear_4326_8t 1.090; best f32_3b_bilinear_3857_8t 0.909

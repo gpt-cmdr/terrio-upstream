@@ -1,0 +1,284 @@
+1 f32_1b_bilinear_3857_8t base 136.235 ms 031dfca01809a501
+1 f32_1b_bilinear_3857_8t cand 158.597 ms 031dfca01809a501
+1 f32_3b_bilinear_3857_8t base 294.864 ms d442f064fdd4d533
+1 f32_3b_bilinear_3857_8t cand 268.020 ms d442f064fdd4d533
+1 u8_1b_bilinear_3857_8t base 138.367 ms a6b97c950313a469
+1 u8_1b_bilinear_3857_8t cand 134.914 ms a6b97c950313a469
+1 u8_3b_bilinear_3857_8t base 261.179 ms 46d252f61b3b9531
+1 u8_3b_bilinear_3857_8t cand 257.247 ms 46d252f61b3b9531
+1 f32_1b_bilinear_3857_1t base 668.228 ms 031dfca01809a501
+1 f32_1b_bilinear_3857_1t cand 661.892 ms 031dfca01809a501
+1 f32_3b_bilinear_3857_1t base 1161.880 ms d442f064fdd4d533
+1 f32_3b_bilinear_3857_1t cand 1201.700 ms d442f064fdd4d533
+1 u8_1b_bilinear_3857_1t base 678.439 ms a6b97c950313a469
+1 u8_1b_bilinear_3857_1t cand 679.132 ms a6b97c950313a469
+1 u8_3b_bilinear_3857_1t base 1227.689 ms 46d252f61b3b9531
+1 u8_3b_bilinear_3857_1t cand 1233.596 ms 46d252f61b3b9531
+1 f32_1b_bilinear_4326_8t base 158.609 ms 3376f97647f6f7eb
+1 f32_1b_bilinear_4326_8t cand 159.866 ms 3376f97647f6f7eb
+1 f32_3b_bilinear_4326_8t base 352.410 ms d8bbed787b3a841b
+1 f32_3b_bilinear_4326_8t cand 352.929 ms d8bbed787b3a841b
+1 u8_1b_bilinear_4326_8t base 172.996 ms 2176a0a9cf0b5cca
+1 u8_1b_bilinear_4326_8t cand 175.934 ms 2176a0a9cf0b5cca
+1 u8_3b_bilinear_4326_8t base 335.210 ms 5df810650f130699
+1 u8_3b_bilinear_4326_8t cand 332.283 ms 5df810650f130699
+1 f32_1b_bilinear_4326_1t base 787.104 ms 3376f97647f6f7eb
+1 f32_1b_bilinear_4326_1t cand 789.338 ms 3376f97647f6f7eb
+1 f32_3b_bilinear_4326_1t base 1662.990 ms d8bbed787b3a841b
+1 f32_3b_bilinear_4326_1t cand 1673.395 ms d8bbed787b3a841b
+1 u8_1b_bilinear_4326_1t base 788.150 ms 2176a0a9cf0b5cca
+1 u8_1b_bilinear_4326_1t cand 779.475 ms 2176a0a9cf0b5cca
+1 u8_3b_bilinear_4326_1t base 1617.276 ms 5df810650f130699
+1 u8_3b_bilinear_4326_1t cand 1738.977 ms 5df810650f130699
+1 f32_1b_cubic_3857_8t base 167.453 ms 4e3aa8c11763bee4
+1 f32_1b_cubic_3857_8t cand 165.773 ms 4e3aa8c11763bee4
+1 f32_3b_cubic_3857_8t base 363.984 ms 0c18605dedee3ebb
+1 f32_3b_cubic_3857_8t cand 357.415 ms 0c18605dedee3ebb
+1 u8_1b_cubic_3857_8t base 186.276 ms 4ef71fe751c18910
+1 u8_1b_cubic_3857_8t cand 164.568 ms 4ef71fe751c18910
+1 u8_3b_cubic_3857_8t base 354.002 ms 8d6a2cea9379e3cc
+1 u8_3b_cubic_3857_8t cand 354.744 ms 8d6a2cea9379e3cc
+1 f32_1b_cubic_3857_1t base 818.864 ms 4e3aa8c11763bee4
+1 f32_1b_cubic_3857_1t cand 834.963 ms 4e3aa8c11763bee4
+1 f32_3b_cubic_3857_1t base 1702.437 ms 0c18605dedee3ebb
+1 f32_3b_cubic_3857_1t cand 1733.169 ms 0c18605dedee3ebb
+1 u8_1b_cubic_3857_1t base 840.039 ms 4ef71fe751c18910
+1 u8_1b_cubic_3857_1t cand 824.780 ms 4ef71fe751c18910
+1 u8_3b_cubic_3857_1t base 1760.277 ms 8d6a2cea9379e3cc
+1 u8_3b_cubic_3857_1t cand 1734.652 ms 8d6a2cea9379e3cc
+1 f32_1b_cubic_4326_8t base 196.357 ms 4446cab1187e2f80
+1 f32_1b_cubic_4326_8t cand 197.583 ms 4446cab1187e2f80
+1 f32_3b_cubic_4326_8t base 512.509 ms 9de47534302fb1c0
+1 f32_3b_cubic_4326_8t cand 455.983 ms 9de47534302fb1c0
+1 u8_1b_cubic_4326_8t base 189.802 ms 1ec386959d37fd24
+1 u8_1b_cubic_4326_8t cand 195.756 ms 1ec386959d37fd24
+1 u8_3b_cubic_4326_8t base 438.746 ms 79530c50fb8f6931
+1 u8_3b_cubic_4326_8t cand 492.838 ms 79530c50fb8f6931
+1 f32_1b_cubic_4326_1t base 990.694 ms 4446cab1187e2f80
+1 f32_1b_cubic_4326_1t cand 988.434 ms 4446cab1187e2f80
+1 f32_3b_cubic_4326_1t base 2262.916 ms 9de47534302fb1c0
+1 f32_3b_cubic_4326_1t cand 2363.575 ms 9de47534302fb1c0
+1 u8_1b_cubic_4326_1t base 995.202 ms 1ec386959d37fd24
+1 u8_1b_cubic_4326_1t cand 971.228 ms 1ec386959d37fd24
+1 u8_3b_cubic_4326_1t base 2272.655 ms 79530c50fb8f6931
+1 u8_3b_cubic_4326_1t cand 2248.912 ms 79530c50fb8f6931
+1 polar_bilinear_4326_8t base 72.842 ms 1241b7c7f63622cf
+1 polar_bilinear_4326_8t cand 73.757 ms 1241b7c7f63622cf
+1 polar_bilinear_4326_1t base 340.261 ms 1241b7c7f63622cf
+1 polar_bilinear_4326_1t cand 346.907 ms 1241b7c7f63622cf
+1 polar_cubic_4326_8t base 166.938 ms 6420610cb6ea8164
+1 polar_cubic_4326_8t cand 157.796 ms 6420610cb6ea8164
+1 polar_cubic_4326_1t base 716.554 ms 6420610cb6ea8164
+1 polar_cubic_4326_1t cand 702.675 ms 6420610cb6ea8164
+1 f32_1b_bilinear_3857_8t_kv313 base 121.101 ms 031dfca01809a501
+1 f32_1b_bilinear_3857_8t_kv313 cand 121.645 ms 031dfca01809a501
+1 f32_1b_cubic_3857_8t_kv313 base 154.492 ms 4e3aa8c11763bee4
+1 f32_1b_cubic_3857_8t_kv313 cand 152.034 ms 4e3aa8c11763bee4
+1 f32_1b_bilinear_3857_1t_kv313 base 563.553 ms 031dfca01809a501
+1 f32_1b_bilinear_3857_1t_kv313 cand 567.315 ms 031dfca01809a501
+1 f32_1b_cubic_3857_1t_kv313 base 721.668 ms 4e3aa8c11763bee4
+1 f32_1b_cubic_3857_1t_kv313 cand 719.842 ms 4e3aa8c11763bee4
+2 f32_1b_bilinear_3857_8t cand 136.611 ms 031dfca01809a501
+2 f32_1b_bilinear_3857_8t base 135.541 ms 031dfca01809a501
+2 f32_3b_bilinear_3857_8t cand 265.996 ms d442f064fdd4d533
+2 f32_3b_bilinear_3857_8t base 296.652 ms d442f064fdd4d533
+2 u8_1b_bilinear_3857_8t cand 157.501 ms a6b97c950313a469
+2 u8_1b_bilinear_3857_8t base 135.479 ms a6b97c950313a469
+2 u8_3b_bilinear_3857_8t cand 256.707 ms 46d252f61b3b9531
+2 u8_3b_bilinear_3857_8t base 263.604 ms 46d252f61b3b9531
+2 f32_1b_bilinear_3857_1t cand 644.636 ms 031dfca01809a501
+2 f32_1b_bilinear_3857_1t base 658.543 ms 031dfca01809a501
+2 f32_3b_bilinear_3857_1t cand 1182.501 ms d442f064fdd4d533
+2 f32_3b_bilinear_3857_1t base 1165.057 ms d442f064fdd4d533
+2 u8_1b_bilinear_3857_1t cand 667.151 ms a6b97c950313a469
+2 u8_1b_bilinear_3857_1t base 680.448 ms a6b97c950313a469
+2 u8_3b_bilinear_3857_1t cand 1205.487 ms 46d252f61b3b9531
+2 u8_3b_bilinear_3857_1t base 1205.255 ms 46d252f61b3b9531
+2 f32_1b_bilinear_4326_8t cand 159.230 ms 3376f97647f6f7eb
+2 f32_1b_bilinear_4326_8t base 177.938 ms 3376f97647f6f7eb
+2 f32_3b_bilinear_4326_8t cand 394.001 ms d8bbed787b3a841b
+2 f32_3b_bilinear_4326_8t base 350.547 ms d8bbed787b3a841b
+2 u8_1b_bilinear_4326_8t cand 157.636 ms 2176a0a9cf0b5cca
+2 u8_1b_bilinear_4326_8t base 161.462 ms 2176a0a9cf0b5cca
+2 u8_3b_bilinear_4326_8t cand 331.632 ms 5df810650f130699
+2 u8_3b_bilinear_4326_8t base 371.828 ms 5df810650f130699
+2 f32_1b_bilinear_4326_1t cand 774.564 ms 3376f97647f6f7eb
+2 f32_1b_bilinear_4326_1t base 776.070 ms 3376f97647f6f7eb
+2 f32_3b_bilinear_4326_1t cand 1672.271 ms d8bbed787b3a841b
+2 f32_3b_bilinear_4326_1t base 1663.463 ms d8bbed787b3a841b
+2 u8_1b_bilinear_4326_1t cand 774.592 ms 2176a0a9cf0b5cca
+2 u8_1b_bilinear_4326_1t base 780.165 ms 2176a0a9cf0b5cca
+2 u8_3b_bilinear_4326_1t cand 1640.652 ms 5df810650f130699
+2 u8_3b_bilinear_4326_1t base 1627.199 ms 5df810650f130699
+2 f32_1b_cubic_3857_8t cand 165.373 ms 4e3aa8c11763bee4
+2 f32_1b_cubic_3857_8t base 188.443 ms 4e3aa8c11763bee4
+2 f32_3b_cubic_3857_8t cand 360.846 ms 0c18605dedee3ebb
+2 f32_3b_cubic_3857_8t base 360.386 ms 0c18605dedee3ebb
+2 u8_1b_cubic_3857_8t cand 164.340 ms 4ef71fe751c18910
+2 u8_1b_cubic_3857_8t base 164.184 ms 4ef71fe751c18910
+2 u8_3b_cubic_3857_8t cand 357.094 ms 8d6a2cea9379e3cc
+2 u8_3b_cubic_3857_8t base 387.318 ms 8d6a2cea9379e3cc
+2 f32_1b_cubic_3857_1t cand 805.659 ms 4e3aa8c11763bee4
+2 f32_1b_cubic_3857_1t base 819.219 ms 4e3aa8c11763bee4
+2 f32_3b_cubic_3857_1t cand 1705.706 ms 0c18605dedee3ebb
+2 f32_3b_cubic_3857_1t base 1692.325 ms 0c18605dedee3ebb
+2 u8_1b_cubic_3857_1t cand 828.599 ms 4ef71fe751c18910
+2 u8_1b_cubic_3857_1t base 831.523 ms 4ef71fe751c18910
+2 u8_3b_cubic_3857_1t cand 1763.986 ms 8d6a2cea9379e3cc
+2 u8_3b_cubic_3857_1t base 1738.887 ms 8d6a2cea9379e3cc
+2 f32_1b_cubic_4326_8t cand 220.262 ms 4446cab1187e2f80
+2 f32_1b_cubic_4326_8t base 219.328 ms 4446cab1187e2f80
+2 f32_3b_cubic_4326_8t cand 454.810 ms 9de47534302fb1c0
+2 f32_3b_cubic_4326_8t base 457.916 ms 9de47534302fb1c0
+2 u8_1b_cubic_4326_8t cand 190.854 ms 1ec386959d37fd24
+2 u8_1b_cubic_4326_8t base 206.831 ms 1ec386959d37fd24
+2 u8_3b_cubic_4326_8t cand 461.892 ms 79530c50fb8f6931
+2 u8_3b_cubic_4326_8t base 434.526 ms 79530c50fb8f6931
+2 f32_1b_cubic_4326_1t cand 988.058 ms 4446cab1187e2f80
+2 f32_1b_cubic_4326_1t base 1003.730 ms 4446cab1187e2f80
+2 f32_3b_cubic_4326_1t cand 2252.733 ms 9de47534302fb1c0
+2 f32_3b_cubic_4326_1t base 2276.599 ms 9de47534302fb1c0
+2 u8_1b_cubic_4326_1t cand 976.555 ms 1ec386959d37fd24
+2 u8_1b_cubic_4326_1t base 972.322 ms 1ec386959d37fd24
+2 u8_3b_cubic_4326_1t cand 2263.871 ms 79530c50fb8f6931
+2 u8_3b_cubic_4326_1t base 2261.804 ms 79530c50fb8f6931
+2 polar_bilinear_4326_8t cand 84.313 ms 1241b7c7f63622cf
+2 polar_bilinear_4326_8t base 72.497 ms 1241b7c7f63622cf
+2 polar_bilinear_4326_1t cand 350.296 ms 1241b7c7f63622cf
+2 polar_bilinear_4326_1t base 343.988 ms 1241b7c7f63622cf
+2 polar_cubic_4326_8t cand 148.476 ms 6420610cb6ea8164
+2 polar_cubic_4326_8t base 139.497 ms 6420610cb6ea8164
+2 polar_cubic_4326_1t cand 712.427 ms 6420610cb6ea8164
+2 polar_cubic_4326_1t base 711.989 ms 6420610cb6ea8164
+2 f32_1b_bilinear_3857_8t_kv313 cand 140.480 ms 031dfca01809a501
+2 f32_1b_bilinear_3857_8t_kv313 base 133.318 ms 031dfca01809a501
+2 f32_1b_cubic_3857_8t_kv313 cand 154.570 ms 4e3aa8c11763bee4
+2 f32_1b_cubic_3857_8t_kv313 base 150.576 ms 4e3aa8c11763bee4
+2 f32_1b_bilinear_3857_1t_kv313 cand 555.451 ms 031dfca01809a501
+2 f32_1b_bilinear_3857_1t_kv313 base 563.865 ms 031dfca01809a501
+2 f32_1b_cubic_3857_1t_kv313 cand 727.575 ms 4e3aa8c11763bee4
+2 f32_1b_cubic_3857_1t_kv313 base 732.135 ms 4e3aa8c11763bee4
+3 f32_1b_bilinear_3857_8t base 151.884 ms 031dfca01809a501
+3 f32_1b_bilinear_3857_8t cand 136.122 ms 031dfca01809a501
+3 f32_3b_bilinear_3857_8t base 265.538 ms d442f064fdd4d533
+3 f32_3b_bilinear_3857_8t cand 269.074 ms d442f064fdd4d533
+3 u8_1b_bilinear_3857_8t base 140.687 ms a6b97c950313a469
+3 u8_1b_bilinear_3857_8t cand 134.671 ms a6b97c950313a469
+3 u8_3b_bilinear_3857_8t base 265.193 ms 46d252f61b3b9531
+3 u8_3b_bilinear_3857_8t cand 288.127 ms 46d252f61b3b9531
+3 f32_1b_bilinear_3857_1t base 639.974 ms 031dfca01809a501
+3 f32_1b_bilinear_3857_1t cand 651.860 ms 031dfca01809a501
+3 f32_3b_bilinear_3857_1t base 1169.785 ms d442f064fdd4d533
+3 f32_3b_bilinear_3857_1t cand 1194.603 ms d442f064fdd4d533
+3 u8_1b_bilinear_3857_1t base 661.062 ms a6b97c950313a469
+3 u8_1b_bilinear_3857_1t cand 661.011 ms a6b97c950313a469
+3 u8_3b_bilinear_3857_1t base 1214.793 ms 46d252f61b3b9531
+3 u8_3b_bilinear_3857_1t cand 1221.833 ms 46d252f61b3b9531
+3 f32_1b_bilinear_4326_8t base 160.898 ms 3376f97647f6f7eb
+3 f32_1b_bilinear_4326_8t cand 159.022 ms 3376f97647f6f7eb
+3 f32_3b_bilinear_4326_8t base 348.842 ms d8bbed787b3a841b
+3 f32_3b_bilinear_4326_8t cand 350.486 ms d8bbed787b3a841b
+3 u8_1b_bilinear_4326_8t base 154.489 ms 2176a0a9cf0b5cca
+3 u8_1b_bilinear_4326_8t cand 180.358 ms 2176a0a9cf0b5cca
+3 u8_3b_bilinear_4326_8t base 359.755 ms 5df810650f130699
+3 u8_3b_bilinear_4326_8t cand 334.380 ms 5df810650f130699
+3 f32_1b_bilinear_4326_1t base 777.008 ms 3376f97647f6f7eb
+3 f32_1b_bilinear_4326_1t cand 782.087 ms 3376f97647f6f7eb
+3 f32_3b_bilinear_4326_1t base 1673.552 ms d8bbed787b3a841b
+3 f32_3b_bilinear_4326_1t cand 1680.525 ms d8bbed787b3a841b
+3 u8_1b_bilinear_4326_1t base 800.670 ms 2176a0a9cf0b5cca
+3 u8_1b_bilinear_4326_1t cand 797.838 ms 2176a0a9cf0b5cca
+3 u8_3b_bilinear_4326_1t base 1664.259 ms 5df810650f130699
+3 u8_3b_bilinear_4326_1t cand 1679.078 ms 5df810650f130699
+3 f32_1b_cubic_3857_8t base 163.431 ms 4e3aa8c11763bee4
+3 f32_1b_cubic_3857_8t cand 164.242 ms 4e3aa8c11763bee4
+3 f32_3b_cubic_3857_8t base 357.381 ms 0c18605dedee3ebb
+3 f32_3b_cubic_3857_8t cand 361.181 ms 0c18605dedee3ebb
+3 u8_1b_cubic_3857_8t base 163.677 ms 4ef71fe751c18910
+3 u8_1b_cubic_3857_8t cand 182.922 ms 4ef71fe751c18910
+3 u8_3b_cubic_3857_8t base 384.957 ms 8d6a2cea9379e3cc
+3 u8_3b_cubic_3857_8t cand 354.174 ms 8d6a2cea9379e3cc
+3 f32_1b_cubic_3857_1t base 813.887 ms 4e3aa8c11763bee4
+3 f32_1b_cubic_3857_1t cand 816.374 ms 4e3aa8c11763bee4
+3 f32_3b_cubic_3857_1t base 1713.813 ms 0c18605dedee3ebb
+3 f32_3b_cubic_3857_1t cand 1705.865 ms 0c18605dedee3ebb
+3 u8_1b_cubic_3857_1t base 847.370 ms 4ef71fe751c18910
+3 u8_1b_cubic_3857_1t cand 828.575 ms 4ef71fe751c18910
+3 u8_3b_cubic_3857_1t base 1742.531 ms 8d6a2cea9379e3cc
+3 u8_3b_cubic_3857_1t cand 1763.974 ms 8d6a2cea9379e3cc
+3 f32_1b_cubic_4326_8t base 197.682 ms 4446cab1187e2f80
+3 f32_1b_cubic_4326_8t cand 196.255 ms 4446cab1187e2f80
+3 f32_3b_cubic_4326_8t base 451.710 ms 9de47534302fb1c0
+3 f32_3b_cubic_4326_8t cand 498.349 ms 9de47534302fb1c0
+3 u8_1b_cubic_4326_8t base 202.873 ms 1ec386959d37fd24
+3 u8_1b_cubic_4326_8t cand 190.459 ms 1ec386959d37fd24
+3 u8_3b_cubic_4326_8t base 435.780 ms 79530c50fb8f6931
+3 u8_3b_cubic_4326_8t cand 448.077 ms 79530c50fb8f6931
+3 f32_1b_cubic_4326_1t base 1012.433 ms 4446cab1187e2f80
+3 f32_1b_cubic_4326_1t cand 1017.476 ms 4446cab1187e2f80
+3 f32_3b_cubic_4326_1t base 2263.275 ms 9de47534302fb1c0
+3 f32_3b_cubic_4326_1t cand 2245.749 ms 9de47534302fb1c0
+3 u8_1b_cubic_4326_1t base 989.611 ms 1ec386959d37fd24
+3 u8_1b_cubic_4326_1t cand 984.007 ms 1ec386959d37fd24
+3 u8_3b_cubic_4326_1t base 2235.385 ms 79530c50fb8f6931
+3 u8_3b_cubic_4326_1t cand 2380.410 ms 79530c50fb8f6931
+3 polar_bilinear_4326_8t base 84.195 ms 1241b7c7f63622cf
+3 polar_bilinear_4326_8t cand 74.325 ms 1241b7c7f63622cf
+3 polar_bilinear_4326_1t base 346.858 ms 1241b7c7f63622cf
+3 polar_bilinear_4326_1t cand 341.001 ms 1241b7c7f63622cf
+3 polar_cubic_4326_8t base 137.322 ms 6420610cb6ea8164
+3 polar_cubic_4326_8t cand 139.621 ms 6420610cb6ea8164
+3 polar_cubic_4326_1t base 707.856 ms 6420610cb6ea8164
+3 polar_cubic_4326_1t cand 750.890 ms 6420610cb6ea8164
+3 f32_1b_bilinear_3857_8t_kv313 base 122.281 ms 031dfca01809a501
+3 f32_1b_bilinear_3857_8t_kv313 cand 122.566 ms 031dfca01809a501
+3 f32_1b_cubic_3857_8t_kv313 base 152.651 ms 4e3aa8c11763bee4
+3 f32_1b_cubic_3857_8t_kv313 cand 149.464 ms 4e3aa8c11763bee4
+3 f32_1b_bilinear_3857_1t_kv313 base 555.849 ms 031dfca01809a501
+3 f32_1b_bilinear_3857_1t_kv313 cand 568.249 ms 031dfca01809a501
+3 f32_1b_cubic_3857_1t_kv313 base 739.968 ms 4e3aa8c11763bee4
+3 f32_1b_cubic_3857_1t_kv313 cand 735.133 ms 4e3aa8c11763bee4
+case                                  base ms    cand ms   ratio   spread b/c  equality
+f32_1b_bilinear_3857_8t                 136.2      136.6   1.003  12.0%/16.5%  identical 
+f32_3b_bilinear_3857_8t                 294.9      268.0   0.909  10.6%/ 1.1%  identical 
+u8_1b_bilinear_3857_8t                  138.4      134.9   0.975   3.8%/16.9%  identical 
+u8_3b_bilinear_3857_8t                  263.6      257.2   0.976   1.5%/12.2%  identical 
+f32_1b_bilinear_3857_1t                 658.5      651.9   0.990   4.3%/ 2.6%  identical 
+f32_3b_bilinear_3857_1t                1165.1     1194.6   1.025   0.7%/ 1.6%  identical 
+u8_1b_bilinear_3857_1t                  678.4      667.2   0.983   2.9%/ 2.7%  identical 
+u8_3b_bilinear_3857_1t                 1214.8     1221.8   1.006   1.8%/ 2.3%  identical 
+f32_1b_bilinear_4326_8t                 160.9      159.2   0.990  12.0%/ 0.5%  identical 
+f32_3b_bilinear_4326_8t                 350.5      352.9   1.007   1.0%/12.3%  identical 
+u8_1b_bilinear_4326_8t                  161.5      175.9   1.090  11.5%/12.9%  identical 
+u8_3b_bilinear_4326_8t                  359.8      332.3   0.924  10.2%/ 0.8%  identical 
+f32_1b_bilinear_4326_1t                 777.0      782.1   1.007   1.4%/ 1.9%  identical 
+f32_3b_bilinear_4326_1t                1663.5     1673.4   1.006   0.6%/ 0.5%  identical 
+u8_1b_bilinear_4326_1t                  788.1      779.5   0.989   2.6%/ 3.0%  identical 
+u8_3b_bilinear_4326_1t                 1627.2     1679.1   1.032   2.9%/ 5.9%  identical 
+f32_1b_cubic_3857_8t                    167.5      165.4   0.988  14.9%/ 0.9%  identical 
+f32_3b_cubic_3857_8t                    360.4      360.8   1.001   1.8%/ 1.0%  identical 
+u8_1b_cubic_3857_8t                     164.2      164.6   1.002  13.8%/11.3%  identical 
+u8_3b_cubic_3857_8t                     385.0      354.7   0.922   8.7%/ 0.8%  identical 
+f32_1b_cubic_3857_1t                    818.9      816.4   0.997   0.7%/ 3.6%  identical 
+f32_3b_cubic_3857_1t                   1702.4     1705.9   1.002   1.3%/ 1.6%  identical 
+u8_1b_cubic_3857_1t                     840.0      828.6   0.986   1.9%/ 0.5%  identical 
+u8_3b_cubic_3857_1t                    1742.5     1764.0   1.012   1.2%/ 1.7%  identical 
+f32_1b_cubic_4326_8t                    197.7      197.6   0.999  11.6%/12.2%  identical 
+f32_3b_cubic_4326_8t                    457.9      456.0   0.996  13.3%/ 9.5%  identical 
+u8_1b_cubic_4326_8t                     202.9      190.9   0.941   8.4%/ 2.8%  identical 
+u8_3b_cubic_4326_8t                     435.8      461.9   1.060   1.0%/ 9.7%  identical 
+f32_1b_cubic_4326_1t                   1003.7      988.4   0.985   2.2%/ 3.0%  identical 
+f32_3b_cubic_4326_1t                   2263.3     2252.7   0.995   0.6%/ 5.2%  identical 
+u8_1b_cubic_4326_1t                     989.6      976.6   0.987   2.3%/ 1.3%  identical 
+u8_3b_cubic_4326_1t                    2261.8     2263.9   1.001   1.6%/ 5.8%  identical 
+polar_bilinear_4326_8t                   72.8       74.3   1.020  16.1%/14.2%  identical 
+polar_bilinear_4326_1t                  344.0      346.9   1.008   1.9%/ 2.7%  identical 
+polar_cubic_4326_8t                     139.5      148.5   1.064  21.2%/12.2%  identical 
+polar_cubic_4326_1t                     712.0      712.4   1.001   1.2%/ 6.8%  identical 
+f32_1b_bilinear_3857_8t_kv313           122.3      122.6   1.002  10.0%/15.4%  identical 
+f32_1b_cubic_3857_8t_kv313              152.7      152.0   0.996   2.6%/ 3.4%  identical 
+f32_1b_bilinear_3857_1t_kv313           563.6      567.3   1.007   1.4%/ 2.3%  identical 
+f32_1b_cubic_3857_1t_kv313              732.1      727.6   0.994   2.5%/ 2.1%  identical 
+geomean ratio 0.996 (speedup 1.00x); worst u8_1b_bilinear_4326_8t 1.090; best f32_3b_bilinear_3857_8t 0.909
+BENCH_OK base
+rc=0

@@ -1,0 +1,10 @@
+case                                  base ms    cand ms   ratio   spread b/c  equality
+pmtiles_ras2fim4326_8t                  475.5      488.4   1.027   0.9%/ 1.7%  identical 
+pmtiles_utm_8t                          854.2      870.8   1.019   1.4%/ 2.1%  identical 
+depthcog_ras2fim4326_8t                  64.2       61.4   0.958  11.0%/10.3%  identical 
+depthcog_utm_8t                         142.0      138.7   0.976   1.7%/12.9%  identical 
+pmtiles_ras2fim4326_1t                  811.0      812.8   1.002   2.5%/ 2.3%  identical 
+pmtiles_utm_1t                         1596.5     1577.7   0.988   2.4%/ 2.9%  identical 
+depthcog_ras2fim4326_1t                 234.4      233.8   0.998   0.7%/ 1.9%  identical 
+depthcog_utm_1t                         587.2      583.2   0.993   2.2%/ 2.7%  identical 
+geomean ratio 0.995 (speedup 1.00x); worst pmtiles_ras2fim4326_8t 1.027; best depthcog_ras2fim4326_8t 0.958

@@ -1,0 +1,10 @@
+== TEST v1 ef1514ec81a9d1865873815b0f463cbca16bb142
+test ops::coverage_clean::tests::many_polygon_coverage_timing ... ignored, timing measurement
+test ops::warp::tests::elision_never_certifies_a_footprint_the_four_tap_kernel_does_not_take ... FAILED
+failures:
+thread 'ops::warp::tests::elision_never_certifies_a_footprint_the_four_tap_kernel_does_not_take' (2970129) panicked at crates/terrio/src/ops/warp.rs:15532:13:
+failures:
+    ops::warp::tests::elision_never_certifies_a_footprint_the_four_tap_kernel_does_not_take
+test result: FAILED. 221 passed; 1 failed; 1 ignored; 0 measured; 3972 filtered out; finished in 6.08s
+error: test failed, to rerun pass `-p terrio --lib`
+rc=101

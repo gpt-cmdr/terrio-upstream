@@ -1,0 +1,49 @@
+== base warp --file dem_utm.tif --epsg 3857
+RESULT op=warp median_ms=140.349 min_ms=140.349 digest=031dfca01809a501 threads=8 iters=1 bands=1 dst=2992x3814 resampling=bilinear kv=3.12
+== base warp --file polar.tif --epsg 4326
+RESULT op=warp median_ms=75.418 min_ms=75.418 digest=1241b7c7f63622cf threads=8 iters=1 bands=1 dst=5098x329 resampling=bilinear kv=3.12
+== base pmtiles --file rgba_4326.tif
+thread 'main' (2890620) panicked at crates/terrio/examples/warp_el_bench.rs:182:38:
+write: InvalidArgument("unknown creation option 'OVERVIEW_RESAMPLING' for tile archives")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+== base pmtiles --file rgba_utm.tif
+thread 'main' (2890630) panicked at crates/terrio/examples/warp_el_bench.rs:182:38:
+write: InvalidArgument("unknown creation option 'OVERVIEW_RESAMPLING' for tile archives")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+== base depthcog --file depth_utm.tif
+RESULT op=depthcog median_ms=144.957 min_ms=144.957 digest=720cabe53a272b3f threads=8 iters=1 bytes=4094304
+== base warp --file u8_utm_3b.tif --epsg 4326 --resampling cubic
+RESULT op=warp median_ms=445.405 min_ms=445.405 digest=79530c50fb8f6931 threads=8 iters=1 bands=3 dst=3445x3388 resampling=cubic kv=3.12
+== v1 warp --file dem_utm.tif --epsg 3857
+RESULT op=warp median_ms=142.257 min_ms=142.257 digest=031dfca01809a501 threads=8 iters=1 bands=1 dst=2992x3814 resampling=bilinear kv=3.12
+== v1 warp --file polar.tif --epsg 4326
+RESULT op=warp median_ms=79.204 min_ms=79.204 digest=1241b7c7f63622cf threads=8 iters=1 bands=1 dst=5098x329 resampling=bilinear kv=3.12
+== v1 pmtiles --file rgba_4326.tif
+thread 'main' (2890802) panicked at crates/terrio/examples/warp_el_bench.rs:182:38:
+write: InvalidArgument("unknown creation option 'OVERVIEW_RESAMPLING' for tile archives")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+== v1 pmtiles --file rgba_utm.tif
+thread 'main' (2890812) panicked at crates/terrio/examples/warp_el_bench.rs:182:38:
+write: InvalidArgument("unknown creation option 'OVERVIEW_RESAMPLING' for tile archives")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+== v1 depthcog --file depth_utm.tif
+RESULT op=depthcog median_ms=152.224 min_ms=152.224 digest=720cabe53a272b3f threads=8 iters=1 bytes=4094304
+== v1 warp --file u8_utm_3b.tif --epsg 4326 --resampling cubic
+RESULT op=warp median_ms=502.135 min_ms=502.135 digest=79530c50fb8f6931 threads=8 iters=1 bands=3 dst=3445x3388 resampling=cubic kv=3.12
+== v2 warp --file dem_utm.tif --epsg 3857
+RESULT op=warp median_ms=144.532 min_ms=144.532 digest=031dfca01809a501 threads=8 iters=1 bands=1 dst=2992x3814 resampling=bilinear kv=3.12
+== v2 warp --file polar.tif --epsg 4326
+RESULT op=warp median_ms=78.923 min_ms=78.923 digest=1241b7c7f63622cf threads=8 iters=1 bands=1 dst=5098x329 resampling=bilinear kv=3.12
+== v2 pmtiles --file rgba_4326.tif
+thread 'main' (2890956) panicked at crates/terrio/examples/warp_el_bench.rs:182:38:
+write: InvalidArgument("unknown creation option 'OVERVIEW_RESAMPLING' for tile archives")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+== v2 pmtiles --file rgba_utm.tif
+thread 'main' (2890966) panicked at crates/terrio/examples/warp_el_bench.rs:182:38:
+write: InvalidArgument("unknown creation option 'OVERVIEW_RESAMPLING' for tile archives")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+== v2 depthcog --file depth_utm.tif
+RESULT op=depthcog median_ms=150.775 min_ms=150.775 digest=720cabe53a272b3f threads=8 iters=1 bytes=4094304
+== v2 warp --file u8_utm_3b.tif --epsg 4326 --resampling cubic
+RESULT op=warp median_ms=446.924 min_ms=446.924 digest=79530c50fb8f6931 threads=8 iters=1 bands=3 dst=3445x3388 resampling=cubic kv=3.12
+rc=0

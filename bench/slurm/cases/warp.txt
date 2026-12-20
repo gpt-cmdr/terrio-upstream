@@ -1,0 +1,40 @@
+f32_1b_bilinear_3857_8t ; 8 ; warp --file dem_utm.tif --epsg 3857 --resampling bilinear --iters 7
+f32_3b_bilinear_3857_8t ; 8 ; warp --file dem_utm_3b.tif --epsg 3857 --resampling bilinear --iters 7
+u8_1b_bilinear_3857_8t ; 8 ; warp --file u8_utm.tif --epsg 3857 --resampling bilinear --iters 7
+u8_3b_bilinear_3857_8t ; 8 ; warp --file u8_utm_3b.tif --epsg 3857 --resampling bilinear --iters 7
+f32_1b_bilinear_3857_1t ; 1 ; warp --file dem_utm.tif --epsg 3857 --resampling bilinear --iters 3
+f32_3b_bilinear_3857_1t ; 1 ; warp --file dem_utm_3b.tif --epsg 3857 --resampling bilinear --iters 3
+u8_1b_bilinear_3857_1t ; 1 ; warp --file u8_utm.tif --epsg 3857 --resampling bilinear --iters 3
+u8_3b_bilinear_3857_1t ; 1 ; warp --file u8_utm_3b.tif --epsg 3857 --resampling bilinear --iters 3
+f32_1b_bilinear_4326_8t ; 8 ; warp --file dem_utm.tif --epsg 4326 --resampling bilinear --iters 7
+f32_3b_bilinear_4326_8t ; 8 ; warp --file dem_utm_3b.tif --epsg 4326 --resampling bilinear --iters 7
+u8_1b_bilinear_4326_8t ; 8 ; warp --file u8_utm.tif --epsg 4326 --resampling bilinear --iters 7
+u8_3b_bilinear_4326_8t ; 8 ; warp --file u8_utm_3b.tif --epsg 4326 --resampling bilinear --iters 7
+f32_1b_bilinear_4326_1t ; 1 ; warp --file dem_utm.tif --epsg 4326 --resampling bilinear --iters 3
+f32_3b_bilinear_4326_1t ; 1 ; warp --file dem_utm_3b.tif --epsg 4326 --resampling bilinear --iters 3
+u8_1b_bilinear_4326_1t ; 1 ; warp --file u8_utm.tif --epsg 4326 --resampling bilinear --iters 3
+u8_3b_bilinear_4326_1t ; 1 ; warp --file u8_utm_3b.tif --epsg 4326 --resampling bilinear --iters 3
+f32_1b_cubic_3857_8t ; 8 ; warp --file dem_utm.tif --epsg 3857 --resampling cubic --iters 7
+f32_3b_cubic_3857_8t ; 8 ; warp --file dem_utm_3b.tif --epsg 3857 --resampling cubic --iters 7
+u8_1b_cubic_3857_8t ; 8 ; warp --file u8_utm.tif --epsg 3857 --resampling cubic --iters 7
+u8_3b_cubic_3857_8t ; 8 ; warp --file u8_utm_3b.tif --epsg 3857 --resampling cubic --iters 7
+f32_1b_cubic_3857_1t ; 1 ; warp --file dem_utm.tif --epsg 3857 --resampling cubic --iters 3
+f32_3b_cubic_3857_1t ; 1 ; warp --file dem_utm_3b.tif --epsg 3857 --resampling cubic --iters 3
+u8_1b_cubic_3857_1t ; 1 ; warp --file u8_utm.tif --epsg 3857 --resampling cubic --iters 3
+u8_3b_cubic_3857_1t ; 1 ; warp --file u8_utm_3b.tif --epsg 3857 --resampling cubic --iters 3
+f32_1b_cubic_4326_8t ; 8 ; warp --file dem_utm.tif --epsg 4326 --resampling cubic --iters 7
+f32_3b_cubic_4326_8t ; 8 ; warp --file dem_utm_3b.tif --epsg 4326 --resampling cubic --iters 7
+u8_1b_cubic_4326_8t ; 8 ; warp --file u8_utm.tif --epsg 4326 --resampling cubic --iters 7
+u8_3b_cubic_4326_8t ; 8 ; warp --file u8_utm_3b.tif --epsg 4326 --resampling cubic --iters 7
+f32_1b_cubic_4326_1t ; 1 ; warp --file dem_utm.tif --epsg 4326 --resampling cubic --iters 3
+f32_3b_cubic_4326_1t ; 1 ; warp --file dem_utm_3b.tif --epsg 4326 --resampling cubic --iters 3
+u8_1b_cubic_4326_1t ; 1 ; warp --file u8_utm.tif --epsg 4326 --resampling cubic --iters 3
+u8_3b_cubic_4326_1t ; 1 ; warp --file u8_utm_3b.tif --epsg 4326 --resampling cubic --iters 3
+polar_bilinear_4326_8t ; 8 ; warp --file polar.tif --epsg 4326 --resampling bilinear --iters 7
+polar_bilinear_4326_1t ; 1 ; warp --file polar.tif --epsg 4326 --resampling bilinear --iters 3
+polar_cubic_4326_8t ; 8 ; warp --file polar.tif --epsg 4326 --resampling cubic --iters 7
+polar_cubic_4326_1t ; 1 ; warp --file polar.tif --epsg 4326 --resampling cubic --iters 3
+f32_1b_bilinear_3857_8t_kv313 ; 8 ; warp --file dem_utm.tif --epsg 3857 --resampling bilinear --kv 3.13 --iters 7
+f32_1b_cubic_3857_8t_kv313 ; 8 ; warp --file dem_utm.tif --epsg 3857 --resampling cubic --kv 3.13 --iters 7
+f32_1b_bilinear_3857_1t_kv313 ; 1 ; warp --file dem_utm.tif --epsg 3857 --resampling bilinear --kv 3.13 --iters 3
+f32_1b_cubic_3857_1t_kv313 ; 1 ; warp --file dem_utm.tif --epsg 3857 --resampling cubic --kv 3.13 --iters 3

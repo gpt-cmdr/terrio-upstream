@@ -1,0 +1,81 @@
+case	round	side	median_ms	min_ms	digest	extra
+pmtiles_ras2fim4326_8t	1	base	472.866	469.484	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_ras2fim4326_8t	1	cand	478.106	473.144	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_utm_8t	1	base	860.357	848.354	de433096ead0ff5e	zooms=8-12 tiles=100
+pmtiles_utm_8t	1	cand	838.853	832.674	de433096ead0ff5e	zooms=8-12 tiles=100
+depthcog_ras2fim4326_8t	1	base	68.330	66.288	a6f546511f8ae20c	bytes=380532
+depthcog_ras2fim4326_8t	1	cand	66.513	64.165	a6f546511f8ae20c	bytes=380532
+depthcog_utm_8t	1	base	148.776	141.049	720cabe53a272b3f	bytes=4094304
+depthcog_utm_8t	1	cand	148.180	146.094	720cabe53a272b3f	bytes=4094304
+pmtiles_ras2fim4326_1t	1	base	815.318	811.940	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_ras2fim4326_1t	1	cand	767.397	758.695	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_utm_1t	1	base	1612.889	1606.407	de433096ead0ff5e	zooms=8-12 tiles=100
+pmtiles_utm_1t	1	cand	1488.561	1479.848	de433096ead0ff5e	zooms=8-12 tiles=100
+depthcog_ras2fim4326_1t	1	base	236.579	234.345	a6f546511f8ae20c	bytes=380532
+depthcog_ras2fim4326_1t	1	cand	226.195	225.544	a6f546511f8ae20c	bytes=380532
+depthcog_utm_1t	1	base	594.310	588.845	720cabe53a272b3f	bytes=4094304
+depthcog_utm_1t	1	cand	622.853	622.116	720cabe53a272b3f	bytes=4094304
+pmtiles_ras2fim4326_8t	2	cand	477.515	464.240	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_ras2fim4326_8t	2	base	476.077	473.057	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_utm_8t	2	cand	838.537	833.314	de433096ead0ff5e	zooms=8-12 tiles=100
+pmtiles_utm_8t	2	base	866.311	854.712	de433096ead0ff5e	zooms=8-12 tiles=100
+depthcog_ras2fim4326_8t	2	cand	61.019	58.084	a6f546511f8ae20c	bytes=380532
+depthcog_ras2fim4326_8t	2	base	61.205	59.467	a6f546511f8ae20c	bytes=380532
+depthcog_utm_8t	2	cand	147.301	145.729	720cabe53a272b3f	bytes=4094304
+depthcog_utm_8t	2	base	154.343	139.736	720cabe53a272b3f	bytes=4094304
+pmtiles_ras2fim4326_1t	2	cand	753.501	752.686	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_ras2fim4326_1t	2	base	825.018	822.818	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_utm_1t	2	cand	1487.031	1482.574	de433096ead0ff5e	zooms=8-12 tiles=100
+pmtiles_utm_1t	2	base	1606.843	1599.373	de433096ead0ff5e	zooms=8-12 tiles=100
+depthcog_ras2fim4326_1t	2	cand	227.013	226.887	a6f546511f8ae20c	bytes=380532
+depthcog_ras2fim4326_1t	2	base	237.716	237.632	a6f546511f8ae20c	bytes=380532
+depthcog_utm_1t	2	cand	615.596	614.701	720cabe53a272b3f	bytes=4094304
+depthcog_utm_1t	2	base	588.663	581.681	720cabe53a272b3f	bytes=4094304
+pmtiles_ras2fim4326_8t	3	base	476.801	472.586	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_ras2fim4326_8t	3	cand	468.023	462.143	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_utm_8t	3	base	879.725	843.023	de433096ead0ff5e	zooms=8-12 tiles=100
+pmtiles_utm_8t	3	cand	841.333	827.457	de433096ead0ff5e	zooms=8-12 tiles=100
+depthcog_ras2fim4326_8t	3	base	62.150	60.222	a6f546511f8ae20c	bytes=380532
+depthcog_ras2fim4326_8t	3	cand	59.311	58.979	a6f546511f8ae20c	bytes=380532
+depthcog_utm_8t	3	base	151.224	139.595	720cabe53a272b3f	bytes=4094304
+depthcog_utm_8t	3	cand	162.384	159.710	720cabe53a272b3f	bytes=4094304
+pmtiles_ras2fim4326_1t	3	base	816.228	815.733	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_ras2fim4326_1t	3	cand	755.289	754.054	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_utm_1t	3	base	1612.871	1606.421	de433096ead0ff5e	zooms=8-12 tiles=100
+pmtiles_utm_1t	3	cand	1495.062	1492.996	de433096ead0ff5e	zooms=8-12 tiles=100
+depthcog_ras2fim4326_1t	3	base	237.254	237.003	a6f546511f8ae20c	bytes=380532
+depthcog_ras2fim4326_1t	3	cand	227.241	226.985	a6f546511f8ae20c	bytes=380532
+depthcog_utm_1t	3	base	594.659	592.621	720cabe53a272b3f	bytes=4094304
+depthcog_utm_1t	3	cand	621.269	618.764	720cabe53a272b3f	bytes=4094304
+pmtiles_ras2fim4326_8t	4	cand	465.388	459.758	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_ras2fim4326_8t	4	base	481.170	467.806	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_utm_8t	4	cand	838.938	826.891	de433096ead0ff5e	zooms=8-12 tiles=100
+pmtiles_utm_8t	4	base	874.248	855.109	de433096ead0ff5e	zooms=8-12 tiles=100
+depthcog_ras2fim4326_8t	4	cand	60.831	58.959	a6f546511f8ae20c	bytes=380532
+depthcog_ras2fim4326_8t	4	base	61.581	59.192	a6f546511f8ae20c	bytes=380532
+depthcog_utm_8t	4	cand	149.474	146.899	720cabe53a272b3f	bytes=4094304
+depthcog_utm_8t	4	base	144.476	141.692	720cabe53a272b3f	bytes=4094304
+pmtiles_ras2fim4326_1t	4	cand	758.305	753.834	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_ras2fim4326_1t	4	base	811.856	811.626	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_utm_1t	4	cand	1492.602	1483.434	de433096ead0ff5e	zooms=8-12 tiles=100
+pmtiles_utm_1t	4	base	1604.087	1591.402	de433096ead0ff5e	zooms=8-12 tiles=100
+depthcog_ras2fim4326_1t	4	cand	226.850	223.581	a6f546511f8ae20c	bytes=380532
+depthcog_ras2fim4326_1t	4	base	236.670	235.023	a6f546511f8ae20c	bytes=380532
+depthcog_utm_1t	4	cand	621.461	619.237	720cabe53a272b3f	bytes=4094304
+depthcog_utm_1t	4	base	588.449	586.640	720cabe53a272b3f	bytes=4094304
+pmtiles_ras2fim4326_8t	5	base	478.973	472.947	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_ras2fim4326_8t	5	cand	465.158	458.359	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_utm_8t	5	base	872.743	856.837	de433096ead0ff5e	zooms=8-12 tiles=100
+pmtiles_utm_8t	5	cand	841.413	840.863	de433096ead0ff5e	zooms=8-12 tiles=100
+depthcog_ras2fim4326_8t	5	base	65.987	63.023	a6f546511f8ae20c	bytes=380532
+depthcog_ras2fim4326_8t	5	cand	60.965	59.038	a6f546511f8ae20c	bytes=380532
+depthcog_utm_8t	5	base	148.985	138.173	720cabe53a272b3f	bytes=4094304
+depthcog_utm_8t	5	cand	148.637	146.357	720cabe53a272b3f	bytes=4094304
+pmtiles_ras2fim4326_1t	5	base	825.624	823.972	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_ras2fim4326_1t	5	cand	751.128	748.147	db8c7b24a44e2cd8	zooms=9-14 tiles=13
+pmtiles_utm_1t	5	base	1600.256	1597.995	de433096ead0ff5e	zooms=8-12 tiles=100
+pmtiles_utm_1t	5	cand	1499.708	1498.074	de433096ead0ff5e	zooms=8-12 tiles=100
+depthcog_ras2fim4326_1t	5	base	238.845	237.555	a6f546511f8ae20c	bytes=380532
+depthcog_ras2fim4326_1t	5	cand	226.493	225.220	a6f546511f8ae20c	bytes=380532
+depthcog_utm_1t	5	base	594.306	589.008	720cabe53a272b3f	bytes=4094304
+depthcog_utm_1t	5	cand	620.961	613.675	720cabe53a272b3f	bytes=4094304

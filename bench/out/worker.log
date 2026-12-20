@@ -1,0 +1,54 @@
+2026-12-20T15:54:28Z start 000-prep
+2026-12-20T15:54:58Z end 000-prep rc=2
+2026-12-20T15:54:58Z start 010-build-base
+2026-12-20T16:04:22Z end 010-build-base rc=0
+2026-12-20T16:04:23Z start 020-build-v1
+2026-12-20T16:10:33Z end 020-build-v1 rc=0
+2026-12-20T16:10:33Z start 021-build-v2
+2026-12-20T16:16:47Z end 021-build-v2 rc=0
+2026-12-20T16:16:47Z start 025-prep
+2026-12-20T16:17:46Z end 025-prep rc=0
+2026-12-20T16:17:47Z start 030-smoke
+2026-12-20T16:17:56Z end 030-smoke rc=0
+2026-12-20T16:17:56Z start 100-aa-warp
+2026-12-20T16:32:38Z end 100-aa-warp rc=0
+2026-12-20T16:32:38Z start 101-build-base-d
+2026-12-20T16:37:03Z end 101-build-base-d rc=0
+2026-12-20T16:37:03Z start 102-build-v1-d
+2026-12-20T16:41:15Z end 102-build-v1-d rc=0
+2026-12-20T16:41:15Z start 103-build-v2-d
+2026-12-20T16:45:45Z end 103-build-v2-d rc=0
+2026-12-20T16:45:45Z start 110-v1-warp
+2026-12-20T17:10:23Z end 110-v1-warp rc=0
+2026-12-20T17:10:23Z start 120-v2-warp
+2026-12-20T17:35:27Z end 120-v2-warp rc=0
+2026-12-20T17:35:27Z start 130-v1-down
+2026-12-20T17:40:05Z end 130-v1-down rc=0
+2026-12-20T17:40:05Z start 140-v2-down
+2026-12-20T17:44:47Z end 140-v2-down rc=0
+2026-12-20T17:44:47Z start 150-aa-down
+2026-12-20T17:47:38Z end 150-aa-down rc=0
+2026-12-20T17:47:38Z start 155-prep-nond
+2026-12-20T17:47:45Z end 155-prep-nond rc=0
+2026-12-20T17:47:45Z start 160-v2-nond
+2026-12-20T17:54:19Z end 160-v2-nond rc=0
+2026-12-20T17:54:19Z start 165-v1-nond
+2026-12-20T18:00:56Z end 165-v1-nond rc=0
+2026-12-20T18:00:57Z start 170-aa-nond
+2026-12-20T18:07:29Z end 170-aa-nond rc=0
+2026-12-20T18:07:29Z start 200-test-v1
+2026-12-20T18:18:50Z end 200-test-v1 rc=101
+2026-12-20T18:18:50Z start 210-test-v2
+2026-12-20T18:26:38Z end 210-test-v2 rc=101
+2026-12-20T18:26:38Z start 220-test-base
+2026-12-20T18:34:44Z end 220-test-base rc=0
+2026-12-20T18:34:44Z start 300-fma
+2026-12-20T18:34:44Z end 300-fma rc=0
+2026-12-20T18:35:59Z start 230-falsifier
+2026-12-20T18:43:53Z end 230-falsifier rc=0
+2026-12-20T18:45:23Z start 240-suite
+2026-12-20T18:46:25Z end 240-suite rc=101
+2026-12-20T18:46:25Z start 250-fma
+2026-12-20T18:47:26Z end 250-fma rc=0
+2026-12-20T18:53:56Z start 260-suite2
+2026-12-20T19:10:53Z end 260-suite2 rc=0
