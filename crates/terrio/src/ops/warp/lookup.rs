@@ -35,10 +35,33 @@ use super::{
 };
 use crate::crs::{SpatialRef, TransformOptions};
 use crate::ops::{Grid, Resampling, invert_gt, warp_round};
-use crate::pixel::{Pixel, RasterElement};
+use crate::pixel::Pixel;
 use crate::raster::{DataType, RasterData};
 use crate::{Error, Result};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+mod warp_sample {
+    pub trait Sealed {}
+}
+
+/// A sample type [`BilinearWarpPlan::apply`] and [`CubicWarpPlan::apply`] warp: `u8`, `i8`, `u16`,
+/// `i16`, `u32`, `i32`, `u64`, `i64`, `f32` or `f64`, the types `RasterData`'s variants hold.
+/// Implemented for these types only.
+#[allow(private_bounds)]
+pub trait WarpSample: warp_sample::Sealed + Pixel + Copy + Send + Sync + 'static {
+    /// The data type of rasters holding this type.
+    const DATA_TYPE: DataType;
+}
+
+macro_rules! warp_sample {
+    ($($t:ty: $v:ident),*) => {$(
+        impl warp_sample::Sealed for $t {}
+        impl WarpSample for $t {
+            const DATA_TYPE: DataType = DataType::$v;
+        }
+    )*};
+}
+warp_sample!(u8: U8, i8: I8, u16: U16, i16: I16, u32: U32, i32: I32, u64: U64, i64: I64, f32: F32, f64: F64);
 
 /// Sentinel stored in [`LookupIndices::U32`] for destination pixels outside the source grid or
 /// whose inverse coordinate transformation failed.
@@ -980,7 +1003,7 @@ impl SampleWarpPlan {
         }
     }
 
-    fn apply<T: RasterElement>(
+    fn apply<T: WarpSample>(
         &self,
         kind: PlanKernel,
         src: &[T],
@@ -1012,7 +1035,7 @@ impl SampleWarpPlan {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_generic_with<T: RasterElement, V: ValidPred<T>>(
+    fn apply_generic_with<T: WarpSample, V: ValidPred<T>>(
         &self,
         kind: PlanKernel,
         src: &[T],
@@ -1182,7 +1205,7 @@ impl ValidPred<f32> for NanF32Valid {
 
 #[derive(Clone, Copy)]
 struct NanValid;
-impl<T: RasterElement> ValidPred<T> for NanValid {
+impl<T: WarpSample> ValidPred<T> for NanValid {
     const HAS_NODATA: bool = true;
     #[inline(always)]
     fn is_valid(self, v: T) -> bool {
@@ -1207,7 +1230,7 @@ impl ValidPred<f32> for FiniteF32Valid {
 /// rather than comparing after lossy `f64` conversion (matching [`NearestWarpPlan::apply`]).
 #[derive(Clone, Copy)]
 struct FiniteGenericValid<T: Copy>(T);
-impl<T: RasterElement> ValidPred<T> for FiniteGenericValid<T> {
+impl<T: WarpSample> ValidPred<T> for FiniteGenericValid<T> {
     const HAS_NODATA: bool = true;
     #[inline(always)]
     fn is_valid(self, v: T) -> bool {
@@ -1539,7 +1562,7 @@ impl BilinearWarpPlan {
     ///
     /// Returns [`Error::InvalidArgument`] if `src.len() != src_width * src_height` or
     /// `dst.len() != dst_width * dst_height` without modifying `dst`.
-    pub fn apply<T: RasterElement>(&self, src: &[T], src_nodata: Option<T>, dst_nodata: Option<T>, dst: &mut [T]) -> Result<()> {
+    pub fn apply<T: WarpSample>(&self, src: &[T], src_nodata: Option<T>, dst_nodata: Option<T>, dst: &mut [T]) -> Result<()> {
         self.0.apply(PlanKernel::Bilinear, src, src_nodata, dst_nodata, dst)
     }
 }
@@ -1663,7 +1686,7 @@ impl CubicWarpPlan {
     ///
     /// Returns [`Error::InvalidArgument`] if `src.len() != src_width * src_height` or
     /// `dst.len() != dst_width * dst_height` without modifying `dst`.
-    pub fn apply<T: RasterElement>(&self, src: &[T], src_nodata: Option<T>, dst_nodata: Option<T>, dst: &mut [T]) -> Result<()> {
+    pub fn apply<T: WarpSample>(&self, src: &[T], src_nodata: Option<T>, dst_nodata: Option<T>, dst: &mut [T]) -> Result<()> {
         self.0.apply(PlanKernel::Cubic, src, src_nodata, dst_nodata, dst)
     }
 }
