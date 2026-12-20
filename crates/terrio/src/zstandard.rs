@@ -63,19 +63,67 @@ mod libzstd {
 #[cfg_attr(all(feature = "libzstd", not(target_family = "wasm")), allow(dead_code))]
 pub(crate) mod pure {
     use super::*;
+    use std::cell::RefCell;
     use zrip::DecompressError;
 
+    thread_local! {
+        /// A compressor per thread, kept across calls with its level: its tables are reused.
+        static COMPRESS_CTX: RefCell<Option<(i32, zrip::CompressContext)>> = const { RefCell::new(None) };
+        /// A decompressor per thread, kept across calls: its workspace is reused.
+        static DECOMPRESS_CTX: RefCell<Option<zrip::DecompressContext>> = const { RefCell::new(None) };
+    }
+
+    fn invalid_input(e: zrip::CompressError) -> Error {
+        Error::new(ErrorKind::InvalidInput, format!("Zstandard: {e}"))
+    }
+
     /// Compresses `data` at `level`: 0 is zstd's default, 3, and `zrip` writes levels -7 to 4, so a
-    /// higher level writes level 4.
+    /// higher level writes level 4. The calling thread's compressor is reused across calls.
     pub(crate) fn compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
         let level = if level == 0 { 3 } else { level.clamp(zrip::MIN_LEVEL, zrip::MAX_LEVEL) };
-        zrip::compress(data, level).map_err(|e| Error::new(ErrorKind::InvalidInput, format!("Zstandard: {e}")))
+        COMPRESS_CTX.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let ctx = match slot.as_mut() {
+                Some((current, ctx)) => {
+                    if *current != level {
+                        if let Err(e) = ctx.set_level(level) {
+                            *slot = None;
+                            return Err(invalid_input(e));
+                        }
+                        *current = level;
+                    }
+                    ctx
+                }
+                None => &mut slot.insert((level, zrip::CompressContext::new(level).map_err(invalid_input)?)).1,
+            };
+            match ctx.compress(data) {
+                Ok(out) => Ok(out.into_owned()),
+                Err(e) => {
+                    *slot = None;
+                    Err(invalid_input(e))
+                }
+            }
+        })
+    }
+
+    /// Decodes `data` into `out` with the calling thread's decompressor, to at most `limit` bytes.
+    /// A decompressor that failed on anything but the limit is dropped, not reused.
+    fn decompress_pooled(data: &[u8], out: &mut Vec<u8>, limit: usize) -> std::result::Result<usize, DecompressError> {
+        DECOMPRESS_CTX.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let r = slot.get_or_insert_with(zrip::DecompressContext::new).decompress_into_with_limit(data, out, limit);
+            if matches!(r, Err(ref e) if !matches!(e, DecompressError::OutputTooSmall)) {
+                *slot = None;
+            }
+            r
+        })
     }
 
     /// Decompresses every frame of `data`, to at most `limit` bytes (more is an error).
     #[cfg_attr(not(feature = "pointcloud"), allow(dead_code))]
     pub(crate) fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>> {
-        zrip::decompress_with_limit(data, limit).map_err(|e| match e {
+        let mut out = Vec::new();
+        decompress_pooled(data, &mut out, limit).map(|_| out).map_err(|e| match e {
             DecompressError::OutputTooSmall => too_long(limit),
             e => invalid(e),
         })
@@ -85,7 +133,8 @@ pub(crate) mod pure {
     /// a stream decoding to more is decoded again as a stream, up to `max` bytes, the rest not
     /// decoded.
     pub(crate) fn frames(data: &[u8], max: usize) -> Result<Vec<u8>> {
-        match zrip::decompress_with_limit(data, max) {
+        let mut out = Vec::new();
+        match decompress_pooled(data, &mut out, max).map(|_| out) {
             Err(DecompressError::OutputTooSmall) => {
                 let mut out = Vec::new();
                 zrip::FrameDecoder::with_limit(data, read_limit(max)).take(max as u64).read_to_end(&mut out)?;
@@ -178,6 +227,27 @@ mod tests {
             }
         }
         assert_eq!(frames(&bomb, usize::MAX).unwrap().len(), (64 << 20) + 100);
+    }
+
+    /// Pooled thread-local contexts write what a fresh `zrip::compress` writes, byte for byte, across
+    /// alternating levels and payloads, and a decoder survives corrupt frames.
+    #[test]
+    fn pooled_contexts_match_fresh_ones() {
+        let (a, b) = (data(131_072, 17), data(65_536, 53));
+        for &(level, written) in &[(1, 1), (3, 3), (4, 4), (9, 4), (-2, -2), (0, 3), (4, 4), (1, 1), (-10, zrip::MIN_LEVEL)] {
+            for payload in [&a, &b] {
+                let got = pure::compress(payload, level).unwrap();
+                assert_eq!(got, zrip::compress(payload, written).unwrap(), "level {level}");
+                assert_eq!(pure::decompress(&got, payload.len()).unwrap(), *payload);
+                assert_eq!(pure::frames(&got, payload.len()).unwrap(), *payload);
+            }
+        }
+        let corrupt = [0x28u8, 0xb5, 0x2f, 0xfd, 0xff, 0xff, 0xff, 0xff];
+        assert!(pure::decompress(&corrupt, 1024).is_err());
+        assert!(pure::frames(&corrupt, 1024).is_err());
+        let ok = pure::compress(&b, 3).unwrap();
+        assert_eq!(pure::decompress(&ok, b.len()).unwrap(), b);
+        assert_eq!(pure::frames(&ok, b.len()).unwrap(), b);
     }
 
     /// Each implementation reads what the other writes, frames concatenated across them too.
