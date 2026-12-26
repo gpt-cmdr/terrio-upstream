@@ -113,9 +113,9 @@ origin = "added"
 reason = "Arrow C data import for WKB arrays: named live PyCapsules retain the borrowed schema; FFI_ArrowArray::from_raw moves the array out and leaves a released value, transferring its release callback once to Arrow's owned ArrayData"
 
 [files."crates/terrio/src/deflate_compress.rs"]
-count = 22
+count = 8
 origin = "added"
-reason = "The libdeflate port's match finder: unaligned 4- and 8-byte loads, match extension and prefetches by raw pointer, as libdeflate does, each bounded by its caller (the greedy, lazy and lazy2 parsers of levels 1 to 9); and the same load and extension at the position one row back, at most the row length before the current position"
+reason = "The libdeflate port's match finder: unaligned 4-byte loads by raw pointer at the hash-chain candidates (bounded by the match finder's invariant: every chain node is an earlier position of the input, at most 32,767 bytes back), at the position one row back and at the positions skipped (both bounded by checks), and a prefetch hint; match extension and the other reads are checked slices"
 
 [files."crates/terrio/src/hugepage_alloc.rs"]
 count = 11

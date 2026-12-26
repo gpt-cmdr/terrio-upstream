@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
-//! Reproducible macro Amdahl audit benchmark for `deflate_compress` (`zlib_compress` vs
+//! DEFLATE compressor benchmark for `deflate_compress` (`zlib_compress` vs
 //! `zlib_compress_rows`, levels 1..7), `zlib-rs` / `flate2` level 6 baseline, and `zrip` ZSTD
-//! levels 1..4 across four realistic 512x512 GeoTIFF/COG tile workloads (64 tiles each).
+//! levels 1..4, on four synthetic workloads of 64 GeoTIFF-like 512x512 tiles each.
 //!
-//! No external data or GDAL required. Every compressor/level output is verified for 100%
-//! lossless roundtrip parity across all 64 tiles outside the timed region. Rounds are
-//! interleaved across all codecs on each workload to cancel host-load drift.
+//! No external data or GDAL is required. Every output is decompressed and compared with its
+//! input outside the timed region. Rounds alternate between the codecs on each workload, so
+//! that a change in the host's load affects them alike.
 //!
 //! Usage:
 //!   cargo run --release -p terrio --no-default-features --features geotiff \
@@ -403,7 +403,7 @@ fn main() {
         Codec::Zrip(4),
     ];
 
-    println!("=== Terrio DEFLATE & zrip ZSTD Macro Amdahl Audit Benchmark ===");
+    println!("=== Terrio DEFLATE compressor benchmark (zlib-rs, flate2 and zrip ZSTD for reference) ===");
     println!("Tile grid: {GRID_X}x{GRID_Y} ({NUM_TILES} tiles of {TILE_W}x{TILE_H}), interleaved rounds={repeats}, single-threaded");
     println!("Workload 2 actual nodata fraction: {nodata_pct:.2}%");
     println!();
